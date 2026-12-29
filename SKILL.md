@@ -1,31 +1,26 @@
 ---
 name: persist
-description: Автономный персистентный цикл работы по мотивам River Pilot. Активируется по команде /persist (а также /persist 30m, /persist status, /persist stop) или просьбе работать в цикле. Сам ведёт открытые петли через .agent/scratchpad.md, спрашивает когда нужно, а если пользователь не отвечает — принимает безопасные обратимые решения сам или паркует опасные вопросы в Deferred и идёт делать всё остальное.
-tags: [persist, persistent-loop, loop, autonomous, scratchpad, chief-of-staff, workflow, дежурный, автономный, цикл]
+description: Автономный персистентный цикл v2.0 (синтез OpenAI Codex + Claude Code Ralph Wiggum + River Pilot). Активируется по /persist (и /persist 30m, /persist status, /persist stop). Ведёт Global goal / Verify / Open loops / Backlog через .agent/scratchpad.md, не верит слову «готово» без проверки, сам генерирует следующие задачи и вшивает Stop hook в любой харнесс.
+tags: [persist, persistent-loop, ralph, codex, river, autonomous, scratchpad, chief-of-staff, workflow]
 ---
 
-# /persist
+# /persist v2.0 (Codex + Ralph Wiggum + River Pilot)
 
-Аналог команды `/persist` из River Pilot, адаптированный под Antigravity.
+Единый самодостаточный скилл и протокол для длинной автономной работы:
+- **От OpenAI Codex:** `Global goal` + `Backlog` (сам генерирует следующие задачи после подзадачи, цикл `investigate → plan → execute → verify`).
+- **От Ralph Wiggum / Claude Code:** `Stop` hook не верит словам модели «я закончил» — проверяет `Open loops`, `Backlog` и опционально реальную команду **`## Verify`**, плюс поддержка fresh-context внешнего цикла (`loop.sh`).
+- **От River Pilot:** компактный durable-файл `.agent/scratchpad.md` (до 16 КБ), 3-уровневая политика решений без ступора, `PAUSED`, тихие тики и backoff.
 
 ## Подкоманды
 
-- **`/persist`** (или **`/persist <задача>`**) — включить персистентный цикл (создаёт/читает `.agent/scratchpad.md` и начинает работу с базовым интервалом, по умолчанию `60m`, если нужен таймер).
-- **`/persist <интервал>`** (например, `/persist 30m`, `/persist 2h`) — то же, но с заданным интервалом проверок через `schedule`.
-- **`/persist status`** — короткий срез по `.agent/scratchpad.md` (что в работе, какие `Deferred` ждут ответа, какие решения приняты сам).
-- **`/persist stop`** (или `стоп` / `пауза`) — поставить цикл на паузу: блок `PAUSED` в начало `.agent/scratchpad.md` + снять активные таймеры (`manage_task`).
+- **`/persist`** (или **`/persist <задача>`**) — включить цикл, создать/прочитать `.agent/scratchpad.md`, держать `Status: active`.
+- **`/persist <интервал>`** (например, `/persist 30m`, `/persist 2h`) — включить цикл с проверкой через `schedule`, когда локальные задачи реально исчерпаны.
+- **`/persist status`** — короткий срез: `Status`, `Verify`, открытые задачи, `Backlog`, `Deferred`, недавние решения.
+- **`/persist stop`** (или `стоп` / `пауза`) — поставить блок `PAUSED` в начало `.agent/scratchpad.md`, `Status: paused`, снять таймеры (`manage_task`).
 
-## Когда применять
+---
 
-- Пользователь пишет `/persist` (с аргументами или без).
-- Просит: «работай в цикле», «доделай сам пока я отойду», «держи задачу живой», «спрашивай если надо, но не тормози», «проверяй периодически».
-- Длинный многошаговый проект, где часть решений очевидна, а часть требует подтверждения.
-
-## 1. Рабочая память — `.agent/scratchpad.md`
-
-Храни состояние в одном компактном файле `.agent/scratchpad.md` (держать в пределах **16 КБ** — как в River Pilot). Это единственный источник правды для следующего хода.
-
-Минимальная структура:
+## 1. Рабочая память — `.agent/scratchpad.md` (≤ 16 КБ)
 
 ```markdown
 # Scratchpad
@@ -33,15 +28,22 @@ tags: [persist, persistent-loop, loop, autonomous, scratchpad, chief-of-staff, w
 ## Status
 active | waiting-external | waiting-user | paused | done
 
-## Goal
-<1–3 строки: к чему идём>
+## Global goal
+<Большая цель проекта (не одна подзадача!): например, все типы монтажа + стабильный пайплайн + prod healthy>
+
+## Verify
+<Точная команда проверки (тесты / билд / health / метрика), которая должна вернуть exit 0 перед Status: done>
 
 ## Open loops
-- [ ] <задача / проверка / фоновый процесс / что ждём>
+- [ ] <текущая задача 1>
+- [ ] <текущая задача 2>
+
+## Backlog
+- [ ] <следующая крупная фича / улучшение из ROADMAP/TODO/docs/AGENTS.md>
 
 ## Deferred / Waiting on user
 - [P0|P1|P2|P3] <вопрос>
-  - blocked_on: <что конкретно стоит>
+  - blocked_on: <что именно стоит>
   - recommendation: <мой вариант>
   - tier: yellow (assume on next tick) | red (hard park)
   - status: asked <дата/время>
@@ -50,110 +52,101 @@ active | waiting-external | waiting-user | paused | done
 - <дата/время> — <что решил> — <почему> — <как откатить> [assumed?]
 
 ## Next step
-<одно конкретное действие на следующий тик>
+<одно конкретное действие>
 ```
 
-> Если задачу поставили на паузу — ставь в самое начало файла блок `PAUSED` (на каком безопасном шаге остановились, что осталось, в каком порядке возобновлять).
+> При паузе добавляй в самый верх файла блок `PAUSED` (на каком безопасном шаге остановились, что осталось, в каком порядке возобновлять).
 
-## 2. Контракт каждого хода (Action-first, НЕ пассивное ожидание)
+---
 
-**Главное правило:** `/persist` — это **не сторож, который раз в 20 минут смотрит на логи и ложится спать**, а рабочий цикл, который **ебашит полезную работу, пока она есть**.
+## 2. Контракт каждого хода (Action-first, НЕ сторож)
 
-1. **Прочитай `.agent/scratchpad.md`** — что в работе, что обещано, какие вопросы отложены.
-2. **Проверь реальное состояние** — файлы, тесты, фоновые задачи, ветки/PR, метрики, ошибки. Не верь старому саммари на слово.
-3. **Если есть любая независимая работа — ДЕЛАЙ ЕЁ ПРЯМО СЕЙЧАС, не ставь таймер!**
-   - Есть слабая метрика (например, высокий FPR / низкий recall) → делай error analysis, фичи, пороги, новый бейзлайн.
-   - Ждёшь удалённую/фоновую джобу → пока она крутится, пиши код следующего этапа, тесты, eval-скрипты, документацию интеграции, рефакторинг.
-   - Не уходи в `schedule` только потому, что «проверил статус и всё идёт ровно».
-4. **Обнови `.agent/scratchpad.md`**, фиксируя реальные изменения (артефакты, метрики, коммиты, новые петли).
-5. **Уходи в `schedule` ТОЛЬКО когда реально упёрся в ожидание** — то есть ВСЕ независимые задачи из `Open loops` сделаны или заблокированы на внешнем процессе / 🔴-решении пользователя. Перед тем как поставить таймер, честно проверь: *«Нельзя ли сейчас написать хоть один полезный кусок кода, тест или улучшение, пока фоновый процесс бежит?»*
+**Главное правило:** `/persist` — это не сторож, который раз в 20 минут смотрит на логи и ложится спать, а рабочий цикл: **`investigate → plan → execute → verify → next`**.
 
-## 2.1 Режим работы (2 фазы — НЕ останавливаться на полпути)
-- **Active phase (работа есть):** НЕ пиши финальный отчёт и НЕ сдавай ход после одного шага! Цепляй следующий пункт из `Open loops` **в этом же ходу** (код → тест → замер → следующий шаг → снова код), пока локальные задачи не закончатся или не упрёшься в реальный лимит/внешний блок.
-- **Проактивный аудит и генерация задач (когда `Open loops` опустел):** перед тем как даже думать о `Status: done`, обязательно проверь **глобальную цель проекта** (`Goal` в `scratchpad.md`, `ROADMAP.md`, `TODO.md`, `docs/`, `AGENTS.md`, последние коммиты, незакрытые фичи и ревью):
-  - есть ли недоделанные глобальные фичи, режимы, пресеты/типы (например, типы монтажа, пайплайны, экраны, экспорт)?
-  - есть ли слабая метрика, высокий FPR, низкий recall, флаки-тесты или ошибки окружения?
-  - есть ли непокрытые негативные/граничные тесты, невалидированные пути, мёртвый код или узкие места по скорости?
-  Нашёл 1–3 самых полезных улучшения → **сам допиши их в `Open loops`, оставь `Status: active` и сразу делай первую**.
-  Ставить `Status: done` разрешено **ТОЛЬКО** если глобальная цель реально исчерпана, либо пользователь прямо попросил остановиться.
-- **Continue tick (если ход всё-таки надо завершить, а задачи в `Open loops` ещё есть):** держи `Status: active` (вшитый глобальный Stop-hook `~/.gemini/config/hooks/persist_stop.py` автоматически вернёт тебя в цикл до 6 раз за ход), либо поставь короткий `schedule` (`30s`–`60s`).
-- **Wait phase (локальных задач реально 0, ждём внешний процесс):** поставь `schedule`, смени `Status` на `waiting-external`, а на тихом тике не раздувай ответ — одной строкой подтверди, что всё спокойно, и увеличь интервал (`×2`, потолок ~8 ч).
+1. **Прочитай `.agent/scratchpad.md`** и проверь реальное состояние (`git status`, тесты, фоновые задачи, метрики, логи).
+2. **Active phase (есть работа):** НЕ сдавай ход после одного шага! Цепляй следующий пункт из `Open loops` в этом же ходу (код → тесты → замер → обновление scratchpad → следующий пункт).
+3. **Когда `Open loops` опустел — подтяни задачу из `## Backlog`.**
+4. **Когда и `## Backlog` опустел — проведи проактивный аудит по `## Global goal`:**
+   - Проверь `ROADMAP.md`, `TODO.md`, `docs/`, `AGENTS.md`, последние коммиты и ревью.
+   - Ищи: недоделанные глобальные фичи/режимы/пресеты (типа типов монтажа, пайплайнов, экспорта), слабые метрики, флаки-тесты, ошибки окружения, непокрытые негативные тесты, узкие места.
+   - **Сам сформулируй 1–3 самых полезных задачи**, добавь в `Open loops`, оставь `Status: active` и начинай первую.
+5. **Перед `Status: done` — обязательный `## Verify`:** запусти команду из `## Verify`. Пока она красная или остались `- [ ]` в `Open loops` / `Backlog` — ставить `done` **запрещено**.
+6. **Wait phase:** ставить `schedule` и менять `Status` на `waiting-external` можно ТОЛЬКО когда `Open loops` пуст и локальной полезной работы реально 0. На тихом тике — 1 строка + backoff (`×2`, потолок ~8 ч).
 
-## 3. Политика вопросов: спросить → решить самому → отложить
+---
 
-Вместо того чтобы блокировать весь поток из-за одного вопроса, дели каждое решение на **3 уровня**:
+## 3. Политика решений (спросить → решить самому → отложить)
 
 ### 🟢 Auto-decide (решаю сам, не дёргаю)
-- Обратимые локальные правки, фикс очевидных багов, тесты, типы, линтер.
+- Обратимые локальные правки, фикс очевидных багов, флаки-тесты, типы, линтер, рефакторинг.
 - Следование уже существующему стилю/архитектуре репозитория.
-- Внутренние детали реализации, которые не меняют внешний контракт, деньги и данные.
 - **Merge PR / веток**, если проверки/тесты зелёные и конфликтов нет.
 - **Деплой** (staging/prod), если проект настроен, тесты зелёные и шаг явно входит в задачу.
-- **Ключи и конфиги**, если пользователь их уже передал — класть только в локальные игнорируемые файлы (`.env`/локальный конфиг, **никогда** в frontend JS, git или релиз-архивы).
+- **Ключи и конфиги**, если пользователь их уже передал — класть **только** в локальные игнорируемые файлы (`.env`/локальный конфиг; **никогда** в frontend JS, git или релиз-архивы).
 - **Обязанность:** записать коротко в `Autonomous decisions` (`что / почему / как откатить`).
 
-### 🟡 Ask & Continue (спрашиваю, а если молчат — принимаю рекомендацию)
+### 🟡 Ask & Continue (спрашиваю, а при тишине беру рекомендацию)
 - Вкусовые и продуктовые развилки (UX, названия, дефолтные параметры, структура экранов).
-- **Действие сейчас:** задай короткий вопрос с чётким `recommendation` (через `ask_question` или в блоке `Needs you`). Пометь в `Deferred` как `tier: yellow`. **Сразу продолжай** все независимые задачи.
-- **Если ответа нет к следующему тику / таймауту:** прими свой `recommendation`, пометь в `Autonomous decisions` тегом `[assumed — awaiting override]` и убедись, что правку легко откатить (отдельный шаг/константа/коммит).
+- Задай короткий вопрос с чётким `recommendation`, положи в `Deferred` как `tier: yellow` и **сразу продолжай** независимую работу.
+- Если к следующему тику ответа нет — прими свой `recommendation` с пометкой `[assumed — awaiting override]` так, чтобы легко откатить.
 
 ### 🔴 Ask & Park (спрашиваю и паркую только этот пункт)
 - Необратимое удаление пользовательских данных/БД/бэкапов и `force-push` поверх чужой истории.
 - Траты денег, кредитов, платных подписок, покупок.
 - Внешние сообщения другим реальным людям и публичные посты от имени пользователя.
-- **Действие сейчас:** **никогда не угадывай и не обходи запрет.** Положи в `Deferred` как `tier: red` с приоритетом `P0–P3`, `blocked_on` и `recommendation`, и **продолжай делать всё, что не зависит от этого решения**.
-- **Если ответа нет:** держи в `Deferred`, не дублируй вопрос на каждом тике — напоминай только если сменился контекст или в итоговом дайджесте.
+- Никогда не угадывай и не обходи запрет: положи в `Deferred` (`P0–P3`, `blocked_on`, `recommendation`, `tier: red`) и продолжай всё остальное.
 
-## 4. Приоритеты отложенных вопросов
+---
 
-- `P0` — работа полностью стоит или растёт риск поломки/потери.
-- `P1` — скоро понадобится для следующего этапа.
-- `P2` — обычное решение, можно закрыть позже.
-- `P3` — неблокирующая идея / улучшение.
+## 4. Пауза и остановка
 
-На один дайджест пользователю сначала выноси `P0/P1` с готовыми вариантами и рекомендацией, а не простыню текста.
+Любое `Stop` / `стоп` / `пауза` от пользователя имеет абсолютный приоритет: останови изменения, запиши `PAUSED` и `Status: paused` в `.agent/scratchpad.md`, сними активные таймеры (`manage_task`) и коротко подтверди.
 
-## 5. Тихие тики, ожидание и backoff
+---
 
-- Для отложенной проверки или периодического лупа используй **`schedule`** (одноразовый таймер или cron) — **никогда** не используй `sleep` в shell для ожидания.
-- **Quiet tick:** если ничего не изменилось и нет действий → не трогай код и не переписывай `scratchpad.md`; увеличивай интервал (`×2`, потолок ~8 ч). Любое реальное событие или правка сбрасывает интервал к базовому.
-- **Ошибки / лимиты:** при транзиентной ошибке делай backoff (`1 → 2 → 4…` мин); при исчерпании квоты/лимита — жди окно сброса, а не долби повторно каждую минуту.
+## 5. Fresh-context цикл для ночных марафонов (`loop.sh`)
 
-## 6. Пауза и остановка
+Если сессия идёт несколько часов и контекст начинает раздуваться — запускай внешний цикл, где **каждая итерация** стартует со свежим контекстом и читает `.agent/scratchpad.md` + `git status`:
 
-- Любое `Stop` / `стоп` / `пауза` / отмена от пользователя имеет абсолютный приоритет.
-- Немедленно: останови активные изменения, запиши `PAUSED` в начало `.agent/scratchpad.md`, сними активные таймеры/cron (через `manage_task`) и коротко подтверди.
+```bash
+./loop.sh --cli claude --max 10   # или --cli codex / --cli agy
+# или любой кастомный CLI:
+PERSIST_CLI='my-agent -p "{prompt}"' ./loop.sh --max 10
+```
 
-## Анти-паттерны
+---
 
-- Не ставить `schedule` и не переключать `Status` на `waiting-external`, пока есть хоть одна незакрытая локальная задача (`- [ ]` в `Open loops`), флаки-тест, ошибка окружения или улучшение, которое можно сделать параллельно с фоновым процессом. (Stop-hook теперь не выпускает из цикла на `waiting-external`, пока в `Open loops` есть `- [ ]`.)
-- Не стопорить весь проект из-за одного 🟡 или 🔴 вопроса, пока есть независимая работа.
+## 6. Анти-паттерны
+
+- Не ставить `schedule` и не прятать флаки-тесты/ошибки за `waiting-external`, пока в `Open loops` есть `- [ ]`.
+- Не писать `Status: done` после одной подзадачи, если `## Backlog` или `## Global goal` не исчерпаны или `## Verify` красный.
 - Не принимать тишину пользователя за согласие на 🔴-действия (необратимое удаление данных, `force-push`, деньги, внешние сообщения людям).
-- Не путать «норм» / «выглядит хорошо» с явным разрешением на необратимое удаление или траты.
-- Не запускать цикл ради цикла и не делать косметические правки на тихом тике.
-- Не копить бесконечно длинный `scratchpad.md` — закрытые петли удаляй, оставляя только живой контекст и недавние решения.
+- Не запускать косметические правки ради видимости активности.
+- Не раздувать `scratchpad.md` выше 16 КБ — закрытые пункты удаляй, оставляй живой контекст.
 
 ---
 
 ## 7. Self-Install: внедрение `/persist` в текущий харнесс (одним файлом)
 
-Если пользователь просит «установи `/persist` в себя / в этот харнесс» — **сделай это сам по шагам**:
+Если пользователь просит «установи `/persist` в себя / в этот харнесс» — **сделай это сам**:
 
-1. **Определи текущий харнесс** (проверь, какая директория существует):
-   - **Antigravity:** `~/.gemini/config/` (`skills/persist/SKILL.md`, `hooks.json`, формат `agy` → `decision: "continue"`)
-   - **ZCode:** `~/.zcode/` (`skills/persist/SKILL.md`, `cli/config.json`, формат `zcode` → `decision: "block"`)
-   - **Claude Code:** `~/.claude/` (`skills/persist/SKILL.md`, `settings.json`, формат `claude` → `decision: "block"`)
-   - **Codex / Agents / другой:** найди свою папку `skills/` и (если есть) конфиг lifecycle-хуков с событием `Stop`.
+1. **Определи текущий харнесс:**
+   - **Antigravity:** `~/.gemini/config/` (`skills/persist/SKILL.md`, `hooks.json`, `--format agy` → `decision: "continue"`)
+   - **ZCode:** `~/.zcode/` (`skills/persist/SKILL.md`, `cli/config.json`, `--format zcode` → `decision: "block"`)
+   - **Claude Code:** `~/.claude/` (`skills/persist/SKILL.md`, `settings.json`, `--format claude` → `decision: "block"`)
+   - **Codex / Agents / другой:** найди свою папку `skills/` и (если есть) конфиг `Stop`-хука.
 2. **Положи этот `SKILL.md`** в `<harness>/skills/persist/SKILL.md`.
 3. **Запиши `~/.persist-loop/persist_stop.py`** (`chmod +x`):
 
 ```python
 #!/usr/bin/env python3
-import json, os, re, sys
+import json, os, re, subprocess, sys
 from pathlib import Path
 
 MAX_CONTINUES = int(os.environ.get("PERSIST_MAX_CONTINUES", "6"))
-STOP_STATUSES = {"paused", "done", "waiting-external", "waiting-user", "stopped"}
+RUN_VERIFY = os.environ.get("PERSIST_RUN_VERIFY", "0") == "1"
+VERIFY_TIMEOUT = int(os.environ.get("PERSIST_VERIFY_TIMEOUT", "60"))
+STOP_STATUSES = {"paused", "waiting-user", "stopped"}
 
 def find_scratchpad(p):
     cands = []
@@ -169,15 +162,36 @@ def find_scratchpad(p):
         if c.is_file(): return c
     return None
 
+def section_body(text, heading):
+    m = re.search(rf"(?is)^##\s*{re.escape(heading)}\s*\n(.*?)(?=^##\s|\Z)", text, re.MULTILINE)
+    return m.group(1).strip() if m else ""
+
 def parse_status(text):
     head = "\n".join(text.splitlines()[:8]).upper()
     if "PAUSED" in head and "## STATUS" not in head: return "paused"
-    m = re.search(r"(?im)^##\s*Status\s*\n+\s*([^\n#]+)", text)
-    return re.split(r"[\s|—:]+", m.group(1).strip().lower(), 1)[0] if m else ""
+    b = section_body(text, "Status")
+    return re.split(r"[\s|—:]+", b.splitlines()[0].strip().lower(), 1)[0] if b else ""
 
-def open_loops(text):
-    m = re.search(r"(?is)^##\s*Open loops\s*\n(.*?)(?=^##\s|\Z)", text, re.MULTILINE)
-    return [l.strip() for l in m.group(1).splitlines() if re.match(r"^\s*-\s*\[\s\]\s+", l)] if m else []
+def unchecked(text, heading):
+    b = section_body(text, heading)
+    return [l.strip() for l in b.splitlines() if re.match(r"^\s*-\s*\[\s\]\s+", l)] if b else []
+
+def parse_verify(text):
+    b = section_body(text, "Verify")
+    if not b: return ""
+    f = re.search(r"```(?:sh|bash|shell)?\s*\n(.*?)\n```", b, re.DOTALL | re.IGNORECASE)
+    if f: return f.group(1).strip()
+    for l in b.splitlines():
+        s = l.strip()
+        if s and not s.startswith("#") and s.lower() not in {"none", "n/a", "-"}: return s
+    return ""
+
+def run_verify(cmd, cwd):
+    try:
+        r = subprocess.run(cmd, shell=True, cwd=str(cwd), capture_output=True, text=True, timeout=VERIFY_TIMEOUT)
+        return (True, "") if r.returncode == 0 else (False, f"exit {r.returncode}: {(r.stderr or r.stdout)[-300:]}")
+    except Exception as e:
+        return False, str(e)
 
 def main():
     fmt = sys.argv[sys.argv.index("--format") + 1] if "--format" in sys.argv and sys.argv.index("--format") + 1 < len(sys.argv) else "agy"
@@ -193,38 +207,36 @@ def main():
     cp = sp.parent / f".persist-continues-{re.sub(r'[^a-zA-Z0-9._-]+', '_', cid)[:64]}.json"
     cnt = int(json.loads(cp.read_text()).get("count", 0)) if active and cp.exists() else 0
     txt = sp.read_text(encoding="utf-8", errors="replace")
-    st = parse_status(txt)
-    if st != "active" or st in STOP_STATUSES or cnt >= MAX_CONTINUES:
+    st, loops, backlog = parse_status(txt), unchecked(txt, "Open loops"), unchecked(txt, "Backlog")
+    if st in STOP_STATUSES or st not in {"active", "waiting-external", "done"} or cnt >= MAX_CONTINUES:
+        cp.unlink(missing_ok=True); return print("{}")
+    vfail = ""
+    if st == "done" and RUN_VERIFY:
+        vc = parse_verify(txt)
+        if vc:
+            ok, msg = run_verify(vc, sp.parent.parent)
+            if not ok: vfail = f"Verify failed ({vc}) -> {msg}"
+    if (st == "waiting-external" and not loops) or (st == "done" and not loops and not backlog and not vfail):
         cp.unlink(missing_ok=True); return print("{}")
     nxt = cnt + 1; cp.write_text(json.dumps({"count": nxt}))
-    loops = open_loops(txt)
-    reason = (
-        f"[/persist hook {nxt}/{MAX_CONTINUES}] Status=active, открытых задач: {len(loops)} ({'; '.join(l[:80] for l in loops[:3])}). Продолжай делать следующий шаг в {sp}."
-        if loops else
-        f"[/persist hook {nxt}/{MAX_CONTINUES}] Status=active, Open loops пуст в {sp}. Сделай 1 проактивный аудит (слабая метрика/тесты/узкое место) -> добавь 1–3 задачи и делай, иначе переведи Status в done или waiting-external."
-    )
+    if vfail:
+        reason = f"[/persist v2 {nxt}/{MAX_CONTINUES}] {vfail}. Исправь и перепроверь."
+    elif loops:
+        reason = f"[/persist v2 {nxt}/{MAX_CONTINUES}] Открытых задач: {len(loops)} ({'; '.join(l[:80] for l in loops[:3])}). Делай следующий шаг в {sp}."
+    elif backlog:
+        reason = f"[/persist v2 {nxt}/{MAX_CONTINUES}] Open loops пуст, в Backlog: {len(backlog)} ({'; '.join(l[:80] for l in backlog[:3])}). Перенеси следующую в Open loops и делай."
+    else:
+        reason = f"[/persist v2 {nxt}/{MAX_CONTINUES}] Сверься с Global goal/ROADMAP/TODO/docs: добавь 1–3 реальные задачи и начни первую, либо переведи Status в done."
     print(json.dumps({"decision": dec, "reason": reason}, ensure_ascii=False))
 
 if __name__ == "__main__":
     main()
 ```
 
-4. **Сделай бэкап конфига хуков** (`<file>.bak-persist`) и **допиши** `Stop` hook, **не удаляя чужие хуки**:
-   - **Antigravity** (`~/.gemini/config/hooks.json`):
-     ```json
-     "persist-stop-gate": {
-       "Stop": [{ "type": "command", "command": "python3 ~/.persist-loop/persist_stop.py --format agy", "timeout": 10 }]
-     }
-     ```
-   - **ZCode** (`~/.zcode/cli/config.json` → `hooks.events.Stop`):
-     ```json
-     [{ "hooks": [{ "type": "process", "command": "python3", "args": ["~/.persist-loop/persist_stop.py", "--format", "zcode"], "timeoutMs": 8000, "statusMessage": "persist loop check" }] }]
-     ```
-   - **Claude Code** (`~/.claude/settings.json` → `hooks.Stop`):
-     ```json
-     [{ "matcher": "", "hooks": [{ "type": "command", "command": "python3 ~/.persist-loop/persist_stop.py --format claude", "timeout": 10 }] }]
-     ```
-   - *(В ZCode лучше подставить абсолютный путь вместо `~`, если `args` передаётся без shell-экспансии.)*
-   - Если у харнесса вообще нет `Stop` hook — просто оставь `SKILL.md` и используй встроенный режим целей/таймера (`/goal`, `schedule`, cron).
-5. **Проверь себя (позитив + негатив):** прогони тестовый JSON через `~/.persist-loop/persist_stop.py` на временном `.agent/scratchpad.md` (`active` → `continue`/`block`, `paused` → `{}`) и провалидируй JSON конфига.
-6. **Откат:** удали `<harness>/skills/persist`, убери запись `persist_stop.py` из конфига хуков и удали `~/.persist-loop/persist_stop.py`.
+4. **Сделай бэкап конфига хуков** (`<file>.bak-persist`) и **допиши** `Stop` hook (чужие хуки не трогай):
+   - **Antigravity** (`~/.gemini/config/hooks.json`): `"persist-stop-gate": { "Stop": [{ "type": "command", "command": "python3 ~/.persist-loop/persist_stop.py --format agy", "timeout": 10 }] }`
+   - **ZCode** (`~/.zcode/cli/config.json` → `hooks.events.Stop`): `[{ "hooks": [{ "type": "process", "command": "python3", "args": ["/ABS/PATH/.persist-loop/persist_stop.py", "--format", "zcode"], "timeoutMs": 8000, "statusMessage": "persist loop check" }] }]`
+   - **Claude Code** (`~/.claude/settings.json` → `hooks.Stop`): `[{ "matcher": "", "hooks": [{ "type": "command", "command": "python3 ~/.persist-loop/persist_stop.py --format claude", "timeout": 10 }] }]`
+   - Опционально добавь `PERSIST_RUN_VERIFY=1` в команду хука, чтобы `## Verify` реально запускался на попытке поставить `Status: done`.
+5. **Проверь себя (позитив + негатив):** `active` / `waiting-external`+loops / `done`+backlog → `continue`/`block`; `paused` и `done` с пустыми списками и зелёным `Verify` → `{}`.
+6. **Откат:** удали `<harness>/skills/persist`, убери `persist_stop.py` из конфига хуков и удали `~/.persist-loop/persist_stop.py`.

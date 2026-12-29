@@ -1,27 +1,33 @@
 #!/usr/bin/env python3
-"""Universal Stop hook for /persist autonomous loops.
+"""Universal Stop hook for /persist v2.0 autonomous loops.
+
+Combines:
+  - OpenAI Codex:      checks `## Global goal`, `## Open loops`, and `## Backlog`
+  - Ralph Wiggum:      optional deterministic `## Verify` gate (`PERSIST_RUN_VERIFY=1`)
+  - River Pilot:       compact `.agent/scratchpad.md` state + strict safety brakes
 
 Supports multiple agent harness payload schemas:
   --format agy     (default) Antigravity 2.0 / CLI: returns {"decision": "continue", "reason": ...}
   --format zcode   ZCode CLI (Claude-style):       returns {"decision": "block", "reason": ...}
   --format claude  Claude Code (alias of zcode):   returns {"decision": "block", "reason": ...}
 
-Safety brakes:
-  - Never fires if `.agent/scratchpad.md` does not exist.
-  - Only fires when `## Status` is `active`.
-  - Immediately yields on `paused`, `done`, `waiting-external`, `waiting-user`, `stopped`.
-  - Immediately yields on `USER_CANCELED`, `ERROR`, budget exhaustion, etc. (agy mode).
-  - Caps consecutive auto-continuations per user turn (default: 6, env `PERSIST_MAX_CONTINUES`).
+Environment knobs:
+  PERSIST_MAX_CONTINUES   max consecutive auto-continuations per user turn (default: 6)
+  PERSIST_RUN_VERIFY      set to "1" to run `## Verify` shell command before allowing `done`
+  PERSIST_VERIFY_TIMEOUT  seconds for `## Verify` command timeout (default: 60)
 """
 from __future__ import annotations
 
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
 MAX_CONTINUES = int(os.environ.get("PERSIST_MAX_CONTINUES", "6"))
+RUN_VERIFY = os.environ.get("PERSIST_RUN_VERIFY", "0") == "1"
+VERIFY_TIMEOUT = int(os.environ.get("PERSIST_VERIFY_TIMEOUT", "60"))
 STOP_STATUSES = {"paused", "waiting-user", "stopped"}
 
 
@@ -48,22 +54,63 @@ def find_scratchpad(payload: dict) -> Path | None:
     return None
 
 
+def section_body(text: str, heading: str) -> str:
+    pattern = rf"(?is)^##\s*{re.escape(heading)}\s*\n(.*?)(?=^##\s|\Z)"
+    m = re.search(pattern, text, re.MULTILINE)
+    return m.group(1).strip() if m else ""
+
+
 def parse_status(text: str) -> str:
     head = "\n".join(text.splitlines()[:8]).upper()
     if "PAUSED" in head and "## STATUS" not in head:
         return "paused"
-    m = re.search(r"(?im)^##\s*Status\s*\n+\s*([^\n#]+)", text)
-    if not m:
+    body = section_body(text, "Status")
+    if not body:
         return ""
-    raw = m.group(1).strip().lower()
-    return re.split(r"[\s|—:]+", raw, maxsplit=1)[0]
+    first_line = body.splitlines()[0].strip().lower()
+    return re.split(r"[\s|—:]+", first_line, maxsplit=1)[0]
 
 
-def open_loops(text: str) -> list[str]:
-    m = re.search(r"(?is)^##\s*Open loops\s*\n(.*?)(?=^##\s|\Z)", text, re.MULTILINE)
-    if not m:
+def unchecked_items(text: str, heading: str) -> list[str]:
+    body = section_body(text, heading)
+    if not body:
         return []
-    return [line.strip() for line in m.group(1).splitlines() if re.match(r"^\s*-\s*\[\s\]\s+", line)]
+    return [line.strip() for line in body.splitlines() if re.match(r"^\s*-\s*\[\s\]\s+", line)]
+
+
+def parse_verify_cmd(text: str) -> str:
+    body = section_body(text, "Verify")
+    if not body:
+        return ""
+    # Support optional fenced code block or plain first non-comment line
+    fence = re.search(r"```(?:sh|bash|shell)?\s*\n(.*?)\n```", body, re.DOTALL | re.IGNORECASE)
+    if fence:
+        return fence.group(1).strip()
+    for line in body.splitlines():
+        s = line.strip()
+        if s and not s.startswith("#") and s.lower() not in {"none", "n/a", "-"}:
+            return s
+    return ""
+
+
+def run_verify(cmd: str, workdir: Path) -> tuple[bool, str]:
+    try:
+        res = subprocess.run(
+            cmd,
+            shell=True,
+            cwd=str(workdir),
+            capture_output=True,
+            text=True,
+            timeout=VERIFY_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"timeout after {VERIFY_TIMEOUT}s"
+    except Exception as exc:
+        return False, f"error: {exc}"
+    if res.returncode == 0:
+        return True, ""
+    tail = (res.stderr or res.stdout or "").strip()[-400:]
+    return False, f"exit {res.returncode}: {tail}"
 
 
 def counter_path(conv_id: str, scratchpad: Path) -> Path:
@@ -124,7 +171,6 @@ def main() -> int:
         return 0
 
     cpath = counter_path(conv_id, scratchpad)
-
     if not continuation_active:
         count = 0
         write_count(cpath, 0)
@@ -138,13 +184,10 @@ def main() -> int:
         return 0
 
     status = parse_status(text)
-    loops = open_loops(text)
+    loops = unchecked_items(text, "Open loops")
+    backlog = unchecked_items(text, "Backlog")
+
     if status in STOP_STATUSES:
-        write_count(cpath, 0)
-        print("{}")
-        return 0
-    # Do not let agents escape via `waiting-external` or `done` while unchecked local tasks remain.
-    if status in {"waiting-external", "done"} and not loops:
         write_count(cpath, 0)
         print("{}")
         return 0
@@ -158,26 +201,54 @@ def main() -> int:
         print("{}")
         return 0
 
+    verify_failure = ""
+    if status == "done" and RUN_VERIFY:
+        verify_cmd = parse_verify_cmd(text)
+        if verify_cmd:
+            ok, detail = run_verify(verify_cmd, scratchpad.parent.parent)
+            if not ok:
+                verify_failure = f"Verify failed ({verify_cmd}) -> {detail}"
+
+    if status == "waiting-external" and not loops:
+        write_count(cpath, 0)
+        print("{}")
+        return 0
+
+    if status == "done" and not loops and not backlog and not verify_failure:
+        write_count(cpath, 0)
+        print("{}")
+        return 0
+
     next_count = count + 1
     write_count(cpath, next_count)
 
-    if loops:
-        preview = "; ".join(l[:100] for l in loops[:3])
+    if verify_failure:
         reason = (
-            f"[/persist hook {next_count}/{MAX_CONTINUES}] Status=active и в "
-            f"{scratchpad} осталось {len(loops)} открытых задач: {preview}. "
-            "Не сдавай ход: сделай следующий реальный шаг (код/тест/замер/улучшение), "
-            "обнови scratchpad и двигайся дальше. Если реально всё заблокировано на внешнем "
-            "процессе — поставь короткий schedule и смени Status на waiting-external."
+            f"[/persist v2 {next_count}/{MAX_CONTINUES}] Нельзя завершить как done: "
+            f"{verify_failure}. Исправь причину, перепроверь Verify и обнови {scratchpad}."
+        )
+    elif loops:
+        preview = "; ".join(item[:90] for item in loops[:3])
+        reason = (
+            f"[/persist v2 {next_count}/{MAX_CONTINUES}] В {scratchpad} осталось "
+            f"{len(loops)} открытых задач: {preview}. Не сдавай ход (и не прячь за "
+            "waiting-external/done): сделай следующий реальный шаг (код/тест/замер), "
+            "обнови scratchpad и двигайся дальше."
+        )
+    elif backlog:
+        preview = "; ".join(item[:90] for item in backlog[:3])
+        reason = (
+            f"[/persist v2 {next_count}/{MAX_CONTINUES}] Open loops пуст, но в ## Backlog "
+            f"осталось {len(backlog)} задач: {preview}. Перенеси следующую самую важную "
+            f"в ## Open loops, держи Status = active и начинай делать в {scratchpad}."
         )
     else:
         reason = (
-            f"[/persist hook {next_count}/{MAX_CONTINUES}] Status=active, но Open loops пуст в "
-            f"{scratchpad}. Проведи один проактивный аудит: найди самую слабую метрику, "
-            "непокрытые негативные тесты, мёртвый код или реальное узкое место — "
-            "добавь 1–3 конкретные задачи в Open loops и начни первую. "
-            "Если улучшать реально нечего или ждёшь внешний процесс — переведи Status в done "
-            "или waiting-external."
+            f"[/persist v2 {next_count}/{MAX_CONTINUES}] Status=active, Open loops и Backlog "
+            f"пусты в {scratchpad}. Сверься с ## Global goal, ROADMAP/TODO/docs/AGENTS.md: "
+            "проведи 1 проактивный аудит (недоделанные глобальные фичи, слабая метрика, "
+            "негативные тесты, узкое место), добавь 1–3 реальные задачи и начни первую. "
+            "Если глобальная цель реально исчерпана — переведи Status в done."
         )
 
     print(json.dumps({"decision": decision_value, "reason": reason}, ensure_ascii=False))
