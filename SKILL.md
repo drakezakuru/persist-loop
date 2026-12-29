@@ -131,3 +131,99 @@ active | waiting-external | waiting-user | paused | done
 - Не путать «норм» / «выглядит хорошо» с явным разрешением на необратимое удаление или траты.
 - Не запускать цикл ради цикла и не делать косметические правки на тихом тике.
 - Не копить бесконечно длинный `scratchpad.md` — закрытые петли удаляй, оставляя только живой контекст и недавние решения.
+
+---
+
+## 7. Self-Install: внедрение `/persist` в текущий харнесс (одним файлом)
+
+Если пользователь просит «установи `/persist` в себя / в этот харнесс» — **сделай это сам по шагам**:
+
+1. **Определи текущий харнесс** (проверь, какая директория существует):
+   - **Antigravity:** `~/.gemini/config/` (`skills/persist/SKILL.md`, `hooks.json`, формат `agy` → `decision: "continue"`)
+   - **ZCode:** `~/.zcode/` (`skills/persist/SKILL.md`, `cli/config.json`, формат `zcode` → `decision: "block"`)
+   - **Claude Code:** `~/.claude/` (`skills/persist/SKILL.md`, `settings.json`, формат `claude` → `decision: "block"`)
+   - **Codex / Agents / другой:** найди свою папку `skills/` и (если есть) конфиг lifecycle-хуков с событием `Stop`.
+2. **Положи этот `SKILL.md`** в `<harness>/skills/persist/SKILL.md`.
+3. **Запиши `~/.persist-loop/persist_stop.py`** (`chmod +x`):
+
+```python
+#!/usr/bin/env python3
+import json, os, re, sys
+from pathlib import Path
+
+MAX_CONTINUES = int(os.environ.get("PERSIST_MAX_CONTINUES", "6"))
+STOP_STATUSES = {"paused", "done", "waiting-external", "waiting-user", "stopped"}
+
+def find_scratchpad(p):
+    cands = []
+    if p.get("cwd"):
+        c = Path(p["cwd"])
+        cands.append(c / ".agent" / "scratchpad.md")
+        for par in c.parents:
+            if (par / ".git").exists() or (par / ".agent" / "scratchpad.md").exists():
+                cands.append(par / ".agent" / "scratchpad.md"); break
+    for wp in p.get("workspacePaths") or []:
+        cands.append(Path(wp) / ".agent" / "scratchpad.md")
+    for c in cands:
+        if c.is_file(): return c
+    return None
+
+def parse_status(text):
+    head = "\n".join(text.splitlines()[:8]).upper()
+    if "PAUSED" in head and "## STATUS" not in head: return "paused"
+    m = re.search(r"(?im)^##\s*Status\s*\n+\s*([^\n#]+)", text)
+    return re.split(r"[\s|—:]+", m.group(1).strip().lower(), 1)[0] if m else ""
+
+def open_loops(text):
+    m = re.search(r"(?is)^##\s*Open loops\s*\n(.*?)(?=^##\s|\Z)", text, re.MULTILINE)
+    return [l.strip() for l in m.group(1).splitlines() if re.match(r"^\s*-\s*\[\s\]\s+", l)] if m else []
+
+def main():
+    fmt = sys.argv[sys.argv.index("--format") + 1] if "--format" in sys.argv and sys.argv.index("--format") + 1 < len(sys.argv) else "agy"
+    try: p = json.load(sys.stdin)
+    except Exception: return print("{}")
+    if fmt in ("zcode", "claude"):
+        cid, active, dec = str(p.get("session_id") or "default"), bool(p.get("stop_hook_active")), "block"
+    else:
+        if p.get("terminationReason") != "NO_TOOL_CALL": return print("{}")
+        cid, active, dec = str(p.get("conversationId") or "default"), bool(p.get("continuationActive")), "continue"
+    sp = find_scratchpad(p)
+    if not sp: return print("{}")
+    cp = sp.parent / f".persist-continues-{re.sub(r'[^a-zA-Z0-9._-]+', '_', cid)[:64]}.json"
+    cnt = int(json.loads(cp.read_text()).get("count", 0)) if active and cp.exists() else 0
+    txt = sp.read_text(encoding="utf-8", errors="replace")
+    st = parse_status(txt)
+    if st != "active" or st in STOP_STATUSES or cnt >= MAX_CONTINUES:
+        cp.unlink(missing_ok=True); return print("{}")
+    nxt = cnt + 1; cp.write_text(json.dumps({"count": nxt}))
+    loops = open_loops(txt)
+    reason = (
+        f"[/persist hook {nxt}/{MAX_CONTINUES}] Status=active, открытых задач: {len(loops)} ({'; '.join(l[:80] for l in loops[:3])}). Продолжай делать следующий шаг в {sp}."
+        if loops else
+        f"[/persist hook {nxt}/{MAX_CONTINUES}] Status=active, Open loops пуст в {sp}. Сделай 1 проактивный аудит (слабая метрика/тесты/узкое место) -> добавь 1–3 задачи и делай, иначе переведи Status в done или waiting-external."
+    )
+    print(json.dumps({"decision": dec, "reason": reason}, ensure_ascii=False))
+
+if __name__ == "__main__":
+    main()
+```
+
+4. **Сделай бэкап конфига хуков** (`<file>.bak-persist`) и **допиши** `Stop` hook, **не удаляя чужие хуки**:
+   - **Antigravity** (`~/.gemini/config/hooks.json`):
+     ```json
+     "persist-stop-gate": {
+       "Stop": [{ "type": "command", "command": "python3 ~/.persist-loop/persist_stop.py --format agy", "timeout": 10 }]
+     }
+     ```
+   - **ZCode** (`~/.zcode/cli/config.json` → `hooks.events.Stop`):
+     ```json
+     [{ "hooks": [{ "type": "process", "command": "python3", "args": ["~/.persist-loop/persist_stop.py", "--format", "zcode"], "timeoutMs": 8000, "statusMessage": "persist loop check" }] }]
+     ```
+   - **Claude Code** (`~/.claude/settings.json` → `hooks.Stop`):
+     ```json
+     [{ "matcher": "", "hooks": [{ "type": "command", "command": "python3 ~/.persist-loop/persist_stop.py --format claude", "timeout": 10 }] }]
+     ```
+   - *(В ZCode лучше подставить абсолютный путь вместо `~`, если `args` передаётся без shell-экспансии.)*
+   - Если у харнесса вообще нет `Stop` hook — просто оставь `SKILL.md` и используй встроенный режим целей/таймера (`/goal`, `schedule`, cron).
+5. **Проверь себя (позитив + негатив):** прогони тестовый JSON через `~/.persist-loop/persist_stop.py` на временном `.agent/scratchpad.md` (`active` → `continue`/`block`, `paused` → `{}`) и провалидируй JSON конфига.
+6. **Откат:** удали `<harness>/skills/persist`, убери запись `persist_stop.py` из конфига хуков и удали `~/.persist-loop/persist_stop.py`.
