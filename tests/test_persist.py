@@ -281,4 +281,4 @@ if __name__ == "__main__":
     test_hook_modes_v21()
     test_loop_sh_safe_env_and_dry_run()
     test_installer_roundtrip_and_spaces()
-    print("ALL PERSIST-LOOP V2.1 TESTS PASSED")
+    print("ALL PERSIST-LOOP V3.0 TESTS PASSED")

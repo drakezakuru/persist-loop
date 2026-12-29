@@ -1,0 +1,14 @@
+[
+  {
+    "id": "T1",
+    "title": "Implement core module and unit tests",
+    "verify": "python3 -m unittest discover -s tests",
+    "passes": false
+  },
+  {
+    "id": "T2",
+    "title": "Add negative and boundary tests",
+    "verify": "python3 -m unittest discover -s tests",
+    "passes": false
+  }
+]

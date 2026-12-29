@@ -1,11 +1,12 @@
-# persist-loop (`/persist` v2.1)
+# persist-loop (`/persist` v3.0)
 
-**Синтез лучших идей автономных циклов из трёх харнессов** — один самодостаточный `SKILL.md` + универсальный `Stop` hook (без тупого капа `6`!) + `loop.sh` для ночных fresh-context прогонов:
+**Синтез лучших идей автономных циклов** — один самодостаточный `SKILL.md` + универсальный `Stop` hook (без тупого капа `6`!) + `.agent/prd.json` + `loop.sh` для ночных fresh-context прогонов:
 
 | Откуда | Что взяли |
 |---|---|
-| **OpenAI Codex** (`/goal`, `/persistent`) | `## Global goal` + `## Backlog` (сам генерирует следующие задачи), цикл `investigate → plan → execute → verify` |
-| **Claude Code + Ralph Wiggum** (`ralph-loop`) | Детерминированный `Stop` hook, опциональный **`## Verify`** gate (`PERSIST_RUN_VERIFY=1`), внешний fresh-context **`loop.sh`** |
+| **OpenAI Codex** (`/goal`, `/persistent`) | `## Global goal` + `## Backlog` + re-audit перед `waiting-external`, цикл `investigate → plan → execute → verify` |
+| **snarktank/ralph** (`ralph-loop`) | Контракт **`.agent/prd.json`** (`passes: false → true`), детерминированный `Stop` hook, **`## Verify`** gate (`PERSIST_RUN_VERIFY=1`), внешний fresh-context **`loop.sh`** |
+| **loop-engineering** | **Maker / Checker** сверка `git diff` и изначального запроса перед закрытием |
 | **River Pilot** (`persist` + daemon) | Компактный durable `.agent/scratchpad.md` (≤ 16 КБ), 3-уровневая политика решений без ступора, `PAUSED`, анти-залипание |
 
 ## Совместимость
