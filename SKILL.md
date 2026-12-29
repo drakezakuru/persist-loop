@@ -427,13 +427,14 @@ def main() -> int:
 
     spath = state_path(conv_id, scratchpad)
     if not continuation_active:
-        state: dict = {"count": 0, "capped": False, "stall": 0, "sig": ""}
+        state: dict = {"count": 0, "capped": False, "stall": 0, "sig": "", "audit": 0}
     else:
         state = read_state(spath)
         state.setdefault("count", 0)
         state.setdefault("capped", False)
         state.setdefault("stall", 0)
         state.setdefault("sig", "")
+        state.setdefault("audit", 0)
 
     # Never re-arm after hitting MAX_CONTINUES within the same continuation turn.
     if continuation_active and state.get("capped"):
@@ -470,7 +471,8 @@ def main() -> int:
             if not ok:
                 verify_failure = f"Verify failed ({verify_cmd}) -> {detail}"
 
-    if status == "waiting-external" and not loops and not backlog:
+    audit_count = int(state.get("audit", 0))
+    if status == "waiting-external" and not loops and not backlog and audit_count >= 1:
         write_state(spath, None)
         print("{}")
         return 0
@@ -489,7 +491,8 @@ def main() -> int:
         print("{}")
         return 0
     next_count = count + 1
-    write_state(spath, {"count": next_count, "capped": False, "stall": stall, "sig": sig})
+    next_audit = audit_count + (1 if (status == "waiting-external" and not loops and not backlog) else 0)
+    write_state(spath, {"count": next_count, "capped": False, "stall": stall, "sig": sig, "audit": next_audit})
     tag = f"{next_count}/{MAX_CONTINUES}" if MAX_CONTINUES > 0 else f"#{next_count} ∞"
 
     notes: list[str] = []
@@ -521,11 +524,12 @@ def main() -> int:
         )
     else:
         reason = (
-            f"[/persist v2.2 {tag}] Status=active, Open loops и Backlog "
-            f"пусты в {scratchpad}. Сверься с ## Global goal, ROADMAP/TODO/docs/AGENTS.md: "
-            "проведи 1 проактивный аудит (недоделанные глобальные фичи, слабая метрика, "
-            "негативные тесты, узкое место), добавь 1–3 реальные задачи и начни первую. "
-            "Если конкретных пробелов не осталось — переведи Status в done и проверь Verify."
+            f"[/persist v2.3 {tag}] Open loops и Backlog пусты в {scratchpad} (Status={status}). "
+            "Не сдавай ход сразу: сверься с изначальным запросом пользователя, ## Global goal, "
+            "PLAN_*.md/ROADMAP/TODO/docs/AGENTS.md и непокрытыми модулями без тестов. "
+            "Если осталось хоть что-то недоделанное — добавь 1–3 конкретные задачи в Open loops, "
+            "верни Status = active и начинай делать первую. "
+            "Уходи в waiting-external/done только если после этой сверки локальной работы реально 0."
         )
 
     if notes:

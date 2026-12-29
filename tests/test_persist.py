@@ -73,9 +73,11 @@ def test_hook_modes_v21() -> None:
         rw = run_hook([], {"cwd": d, "conversationId": "w1", "terminationReason": "NO_TOOL_CALL", "continuationActive": False})
         assert rw.get("decision") == "continue" and "Backlog" in rw["reason"], rw
 
-        # waiting-external with NO loops and NO backlog MAY stop
+        # waiting-external with NO loops and NO backlog triggers 1 Codex re-audit before allowing stop
         sp.write_text("# S\n\n## Status\nwaiting-external\n\n## Open loops\n- [x] done\n", encoding="utf-8")
-        assert run_hook([], {"cwd": d, "conversationId": "w2", "terminationReason": "NO_TOOL_CALL", "continuationActive": False}) == {}
+        rwa = run_hook([], {"cwd": d, "conversationId": "w2", "terminationReason": "NO_TOOL_CALL", "continuationActive": False})
+        assert rwa.get("decision") == "continue" and "PLAN_*.md" in rwa["reason"], rwa
+        assert run_hook([], {"cwd": d, "conversationId": "w2", "terminationReason": "NO_TOOL_CALL", "continuationActive": True}) == {}
 
         # done + Backlog MUST continue
         sp.write_text("# S\n\n## Status\ndone\n\n## Backlog\n- [ ] montage\n", encoding="utf-8")
