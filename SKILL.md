@@ -33,6 +33,13 @@ tags: [persist, persistent-loop, ralph, codex, river, autonomous, scratchpad, ch
 3. Если `.agent/scratchpad.md` уже есть — переведи `## Status` в `active` (если не стоит `PAUSED`), прочитай его и **сразу выполняй** верхнюю задачу из `Open loops` (или из `Backlog`, или проведи аудит и сам создай задачи).
 4. На `Stop` дальше тебя автоматически ведёт `persist_stop.py`.
 
+## Связка с `xqc2senior` (из сумбурной речи → неубиваемое выполнение)
+
+Если пользователь пришёл с **готовым ТЗ от `xqc2senior`** (или вызвал `xqc2senior` + `/persist`):
+1. Не переписывай бриф — **разложи каждый пункт `Acceptance` (`AC-1…AC-N`) и шаги `Work plan` в `.agent/prd.json`** с `"passes": false` (и командой проверки в `verify`, если известна).
+2. Скопируй `Outcome` в `## Global goal`, а `Scope.Out` / запреты — в ограничения `.agent/scratchpad.md`.
+3. Дальше запускай `/persist`: исполнитель физически не сможет уйти в `waiting-external` или `done`, пока **все `AC` из ТЗ `xqc2senior`** не получат `"passes": true` после реальной проверки.
+
 ## Подкоманды
 
 - **`/persist`** (или **`/persist <задача>`**) — включить цикл, создать/прочитать `.agent/scratchpad.md`, держать `Status: active`.
