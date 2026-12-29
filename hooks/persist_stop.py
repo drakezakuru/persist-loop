@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 
 MAX_CONTINUES = int(os.environ.get("PERSIST_MAX_CONTINUES", "6"))
-STOP_STATUSES = {"paused", "done", "waiting-external", "waiting-user", "stopped"}
+STOP_STATUSES = {"paused", "done", "waiting-user", "stopped"}
 
 
 def find_scratchpad(payload: dict) -> Path | None:
@@ -138,7 +138,17 @@ def main() -> int:
         return 0
 
     status = parse_status(text)
-    if status != "active" or status in STOP_STATUSES:
+    loops = open_loops(text)
+    if status in STOP_STATUSES:
+        write_count(cpath, 0)
+        print("{}")
+        return 0
+    # Do not let agents escape via `waiting-external` while unchecked local tasks remain.
+    if status == "waiting-external" and not loops:
+        write_count(cpath, 0)
+        print("{}")
+        return 0
+    if status not in {"active", "waiting-external"}:
         write_count(cpath, 0)
         print("{}")
         return 0
@@ -148,7 +158,6 @@ def main() -> int:
         print("{}")
         return 0
 
-    loops = open_loops(text)
     next_count = count + 1
     write_count(cpath, next_count)
 

@@ -39,9 +39,18 @@ def test_hook_modes() -> None:
         # Negative: USER_CANCELED / ERROR / paused / waiting-external / done
         assert run_hook([], {"cwd": d, "conversationId": "a1", "terminationReason": "USER_CANCELED", "continuationActive": True}) == {}
         assert run_hook([], {"cwd": d, "conversationId": "a1", "terminationReason": "ERROR", "continuationActive": True}) == {}
-        for st in ("paused", "done", "waiting-external", "waiting-user", "stopped"):
+        for st in ("paused", "done", "waiting-user", "stopped"):
             sp.write_text(f"# S\n\n## Status\n{st}\n\n## Open loops\n- [ ] x\n", encoding="utf-8")
             assert run_hook([], {"cwd": d, "conversationId": "a1", "terminationReason": "NO_TOOL_CALL", "continuationActive": True}) == {}, st
+
+        # waiting-external WITH unchecked open loops MUST continue (no escape hatch!)
+        sp.write_text("# S\n\n## Status\nwaiting-external\n\n## Open loops\n- [ ] fix flaky test\n", encoding="utf-8")
+        rw = run_hook([], {"cwd": d, "conversationId": "a1", "terminationReason": "NO_TOOL_CALL", "continuationActive": True})
+        assert rw.get("decision") == "continue", rw
+
+        # waiting-external with NO open loops MAY stop
+        sp.write_text("# S\n\n## Status\nwaiting-external\n\n## Open loops\n- [x] all local done\n", encoding="utf-8")
+        assert run_hook([], {"cwd": d, "conversationId": "a1", "terminationReason": "NO_TOOL_CALL", "continuationActive": True}) == {}
 
         # Positive: zcode & claude modes return "block"
         sp.write_text("# S\n\n## Status\nactive\n\n## Open loops\n- [ ] x\n", encoding="utf-8")
