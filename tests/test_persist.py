@@ -147,7 +147,7 @@ def test_loop_sh_safe_env_and_dry_run() -> None:
 
         # Ensure PERSIST_CLI receives prompt via env var without executing backticks in prompt
         env = os.environ.copy()
-        env["PERSIST_CLI"] = 'python3 -c "import os; print(\"LEN=\" + str(len(os.environ[\"PERSIST_PROMPT\"])))"'
+        env["PERSIST_CLI"] = "python3 -c 'import os; print(\"LEN=\" + str(len(os.environ[\"PERSIST_PROMPT\"])))'"
         out_env = subprocess.check_output(["bash", str(LOOP), "--max", "1"], cwd=d, text=True, env=env)
         assert "LEN=" in out_env, out_env
 
