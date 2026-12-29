@@ -112,7 +112,7 @@ run_once() {
   case "$CLI" in
     claude) run_with_timeout claude -p "$prompt" 2>&1 | tee "$log_file"; return "${PIPESTATUS[0]}" ;;
     codex)  run_with_timeout codex exec --skip-git-repo-check "$prompt" 2>&1 | tee "$log_file"; return "${PIPESTATUS[0]}" ;;
-    agy)    run_with_timeout agy -p "$prompt" 2>&1 | tee "$log_file"; return "${PIPESTATUS[0]}" ;;
+    agy)    run_with_timeout agy --mode auto --print-timeout "${ITER_TIMEOUT}s" -p "$prompt" 2>&1 | tee "$log_file"; return "${PIPESTATUS[0]}" ;;
     *) echo "Unsupported --cli '$CLI'. Set PERSIST_CLI='my-agent -p \"\$PERSIST_PROMPT\"'." >&2; exit 2 ;;
   esac
 }
