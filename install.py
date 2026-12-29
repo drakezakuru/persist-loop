@@ -146,13 +146,20 @@ def configure_zcode(home: Path, hook_path: Path, dry_run: bool, uninstall: bool)
                 out.append(f"  skipped hook ({err})")
                 return out
             assert data is not None
-            stops = data.get("hooks", {}).get("events", {}).get("Stop", [])
+            hooks_raw = data.get("hooks")
+            hooks = hooks_raw if isinstance(hooks_raw, dict) else {}
+            events_raw = hooks.get("events")
+            events = events_raw if isinstance(events_raw, dict) else {}
+            stops_raw = events.get("Stop")
+            stops = stops_raw if isinstance(stops_raw, list) else []
             new_stops = [g for g in stops if "persist_stop.py" not in json.dumps(g)]
             if len(new_stops) != len(stops):
                 if new_stops:
-                    data["hooks"]["events"]["Stop"] = new_stops
+                    events["Stop"] = new_stops
                 else:
-                    data["hooks"]["events"].pop("Stop", None)
+                    events.pop("Stop", None)
+                hooks["events"] = events
+                data["hooks"] = hooks
                 save_json(cfg_file, data, dry_run)
                 out.append(f"  {_prefix(dry_run)}removed Stop hook from {cfg_file}")
         return out
@@ -165,7 +172,11 @@ def configure_zcode(home: Path, hook_path: Path, dry_run: bool, uninstall: bool)
         assert data is not None
         hooks = data.setdefault("hooks", {})
         hooks.setdefault("enabled", True)
-        hooks["timeoutMs"] = max(int(hooks.get("timeoutMs", 0) or 0), HOOK_TIMEOUT_MS)
+        try:
+            cur_to = int(hooks.get("timeoutMs", 0) or 0)
+        except Exception:
+            cur_to = 0
+        hooks["timeoutMs"] = max(cur_to, HOOK_TIMEOUT_MS)
         events = hooks.setdefault("events", {})
         stops = [g for g in events.get("Stop", []) if "persist_stop.py" not in json.dumps(g)]
         stops.append(

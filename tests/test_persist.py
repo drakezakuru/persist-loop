@@ -135,6 +135,46 @@ def test_hook_modes_v21() -> None:
         # Negative: USER_CANCELED / ERROR / waiting-user
         assert run_hook([], {"cwd": d, "conversationId": "a1", "terminationReason": "USER_CANCELED", "continuationActive": True}) == {}
         assert run_hook([], {"cwd": d, "conversationId": "a1", "terminationReason": "ERROR", "continuationActive": True}) == {}
+        sp.write_text("# S\n\n## Status\nwaiting-user\n\n## Open loops\n- [ ] x\n", encoding="utf-8")
+        assert run_hook([], {"cwd": d, "conversationId": "wu1", "terminationReason": "NO_TOOL_CALL", "continuationActive": False}) == {}
+
+        # Top-of-file PAUSED marker MUST override `## Status: active`
+        sp.write_text("# PAUSED\n\n## Status\nactive\n\n## Open loops\n- [ ] x\n", encoding="utf-8")
+        assert run_hook([], {"cwd": d, "conversationId": "ov1", "terminationReason": "NO_TOOL_CALL", "continuationActive": False}) == {}
+
+        # Inline `## Status = active` accepted
+        sp.write_text("# S\n\n## Status = active\n\n## Open loops\n- [ ] eq task\n", encoding="utf-8")
+        assert run_hook([], {"cwd": d, "conversationId": "eq1", "terminationReason": "NO_TOOL_CALL", "continuationActive": False}).get("decision") == "continue"
+
+        # Inline backticks in `## Verify` are stripped (not executed as bash command substitution)
+        sp.write_text("# S\n\n## Status\ndone\n\n## Verify\n`python3 -c \"raise SystemExit(0)\"`\n", encoding="utf-8")
+        assert run_hook([], {"cwd": d, "conversationId": "bt1", "terminationReason": "NO_TOOL_CALL", "continuationActive": False}, {"PERSIST_RUN_VERIFY": "1"}) == {}
+
+        # Proactive audit branch (active + empty Open loops & Backlog)
+        sp.write_text("# S\n\n## Status\nactive\n\n## Global goal\nShip v2\n", encoding="utf-8")
+        ra = run_hook([], {"cwd": d, "conversationId": "aud1", "terminationReason": "NO_TOOL_CALL", "continuationActive": False})
+        assert ra.get("decision") == "continue" and "Global goal" in ra["reason"], ra
+
+        # >16 KB scratchpad warning
+        sp.write_text("# S\n\n## Status\nactive\n\n## Open loops\n- [ ] big\n\n" + ("x" * 17000), encoding="utf-8")
+        rbig = run_hook([], {"cwd": d, "conversationId": "big1", "terminationReason": "NO_TOOL_CALL", "continuationActive": False})
+        assert rbig.get("decision") == "continue" and "16 КБ" in rbig["reason"], rbig
+
+        # `capped: true` resets when continuationActive=False (new user turn re-arms /persist!)
+        sp.write_text("# S\n\n## Status\nactive\n\n## Open loops\n- [ ] x\n", encoding="utf-8")
+        env_cap2 = {"PERSIST_MAX_CONTINUES": "1", "PERSIST_MAX_STALL": "0"}
+        assert run_hook([], {"cwd": d, "conversationId": "rearm1", "terminationReason": "NO_TOOL_CALL", "continuationActive": False}, env_cap2).get("decision") == "continue"
+        assert run_hook([], {"cwd": d, "conversationId": "rearm1", "terminationReason": "NO_TOOL_CALL", "continuationActive": True}, env_cap2) == {}
+        assert run_hook([], {"cwd": d, "conversationId": "rearm1", "terminationReason": "NO_TOOL_CALL", "continuationActive": False}, env_cap2).get("decision") == "continue"
+
+        # Mere timestamp churn in scratchpad prose must NOT defeat MAX_STALL
+        env_st2 = {"PERSIST_MAX_STALL": "2", "PERSIST_MAX_CONTINUES": "0"}
+        sp.write_text("# S\n\n## Status\nactive\n\n## Open loops\n- [ ] x\n\n## Notes\nt=1\n", encoding="utf-8")
+        assert run_hook([], {"cwd": d, "conversationId": "ch1", "terminationReason": "NO_TOOL_CALL", "continuationActive": False}, env_st2).get("decision") == "continue"
+        sp.write_text("# S\n\n## Status\nactive\n\n## Open loops\n- [ ] x\n\n## Notes\nt=2\n", encoding="utf-8")
+        assert run_hook([], {"cwd": d, "conversationId": "ch1", "terminationReason": "NO_TOOL_CALL", "continuationActive": True}, env_st2).get("decision") == "continue"
+        sp.write_text("# S\n\n## Status\nactive\n\n## Open loops\n- [ ] x\n\n## Notes\nt=3\n", encoding="utf-8")
+        assert run_hook([], {"cwd": d, "conversationId": "ch1", "terminationReason": "NO_TOOL_CALL", "continuationActive": True}, env_st2) == {}
 
 
 def test_loop_sh_safe_env_and_dry_run() -> None:
@@ -154,6 +194,17 @@ def test_loop_sh_safe_env_and_dry_run() -> None:
         (ag / "scratchpad.md").write_text("# S\n\n## Status: paused\n", encoding="utf-8")
         out2 = subprocess.check_output(["bash", str(LOOP), "--cli", "codex", "--max", "3", "--dry-run"], cwd=d, text=True)
         assert "stopping at iteration 1: Status=paused" in out2, out2
+
+        # Fenced `## Status: paused` before real `## Status: active` must NOT stop loop.sh
+        (ag / "scratchpad.md").write_text("# S\n```md\n## Status: paused\n```\n## Status: active\n## Open loops\n- [ ] x\n", encoding="utf-8")
+        out3 = subprocess.check_output(["bash", str(LOOP), "--cli", "codex", "--max", "3", "--dry-run"], cwd=d, text=True)
+        assert "iteration 1/3" in out3, out3
+
+        # Fatal exit code 127 must stop immediately without retrying
+        env127 = os.environ.copy()
+        env127["PERSIST_CLI"] = "nonexistent_cmd_xyz_persist_test"
+        res127 = subprocess.run(["bash", str(LOOP), "--max", "3", "--sleep", "0"], cwd=d, text=True, capture_output=True, env=env127)
+        assert res127.returncode == 127 and "fatal exit 127" in res127.stderr, (res127.returncode, res127.stderr)
 
 
 def test_installer_roundtrip_and_spaces() -> None:

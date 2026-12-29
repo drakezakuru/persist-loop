@@ -1,10 +1,10 @@
 ---
 name: persist
-description: Автономный персистентный цикл v2.0 (синтез OpenAI Codex + Claude Code Ralph Wiggum + River Pilot). Активируется по /persist (и /persist 30m, /persist status, /persist stop). Ведёт Global goal / Verify / Open loops / Backlog через .agent/scratchpad.md, не верит слову «готово» без проверки, сам генерирует следующие задачи и вшивает Stop hook в любой харнесс.
+description: Автономный персистентный цикл v2.2 (синтез OpenAI Codex + Claude Code Ralph Wiggum + River Pilot). Активируется по /persist (и /persist 30m, /persist status, /persist stop). Ведёт Global goal / Verify / Open loops / Backlog через .agent/scratchpad.md, не верит слову «готово» без проверки, сам генерирует следующие задачи и вшивает Stop hook в любой харнесс.
 tags: [persist, persistent-loop, ralph, codex, river, autonomous, scratchpad, chief-of-staff, workflow]
 ---
 
-# /persist v2.1 (Codex + Ralph Wiggum + River Pilot)
+# /persist v2.2 (Codex + Ralph Wiggum + River Pilot)
 
 Единый самодостаточный скилл и протокол для длинной автономной работы:
 - **От OpenAI Codex:** `Global goal` + `Backlog` (сам генерирует следующие задачи после подзадачи, цикл `investigate → plan → execute → verify`).
@@ -119,7 +119,7 @@ active | waiting-external | waiting-user | paused | done
 ```bash
 ./loop.sh --cli claude --max 10   # или --cli codex / --cli agy
 # или любой кастомный CLI:
-PERSIST_CLI='my-agent -p "{prompt}"' ./loop.sh --max 10
+PERSIST_CLI='my-agent -p "$PERSIST_PROMPT"' ./loop.sh --max 10
 ```
 
 ---
@@ -148,7 +148,7 @@ PERSIST_CLI='my-agent -p "{prompt}"' ./loop.sh --max 10
 
 ```python
 #!/usr/bin/env python3
-"""Universal Stop hook for /persist v2.1 autonomous loops.
+"""Universal Stop hook for /persist v2.2 autonomous loops.
 
 Combines:
   - OpenAI Codex:      checks `## Global goal`, `## Open loops`, and `## Backlog`
@@ -233,7 +233,7 @@ def _strip_fences(lines: list[str]) -> list[tuple[str, bool]]:
 def section_body(text: str, heading: str) -> str:
     lines = text.splitlines()
     tagged = _strip_fences(lines)
-    hpat = re.compile(rf"(?i)^##\s*{re.escape(heading)}(?:\s*[:—-]\s*(.*))?\s*$")
+    hpat = re.compile(rf"(?i)^##\s*{re.escape(heading)}(?:\s*[:—=-]\s*(.*))?\s*$")
     any_h = re.compile(r"^##\s+\S")
     collected: list[str] = []
     inside = False
@@ -254,12 +254,12 @@ def section_body(text: str, heading: str) -> str:
 
 
 def parse_status(text: str) -> str:
+    # An explicit standalone PAUSED marker at the top always overrides `## Status`.
+    for line, in_fence in _strip_fences(text.splitlines()[:8]):
+        if not in_fence and re.match(r"^\s*(?:#+\s*)?PAUSED(?:\b|\s*[:—=-])", line.strip()):
+            return "paused"
     body = section_body(text, "Status")
     if not body:
-        # Only treat an explicit standalone PAUSED marker line (not prose containing the word "paused").
-        for line, in_fence in _strip_fences(text.splitlines()[:8]):
-            if not in_fence and re.match(r"^\s*(?:#+\s*)?PAUSED(?:\b|\s*[:—-])", line.strip()):
-                return "paused"
         return ""
     first_line = body.splitlines()[0].strip().lower()
     first_line = re.sub(r"^[-*+]\s+", "", first_line)
@@ -285,6 +285,8 @@ def parse_verify_cmd(text: str) -> str:
     for line in body.splitlines():
         s = line.strip()
         if s and not s.startswith("#") and s.lower() not in {"none", "n/a", "-"}:
+            if s.startswith("`") and s.endswith("`") and len(s) >= 2 and s.count("`") == 2:
+                s = s[1:-1].strip()
             return s
     return ""
 
@@ -310,19 +312,56 @@ def run_verify(cmd: str, workdir: Path) -> tuple[bool, str]:
 
 
 def _progress_sig(workdir: Path, text: str) -> str:
-    """Cheap hash of repo state + scratchpad tasks to detect stalls."""
-    parts = [hashlib.sha1(text.encode("utf-8", errors="replace")).hexdigest()[:12]]
+    """Hash meaningful progress: (status, open loops, backlog) + git HEAD/diff/untracked stats.
+
+    Excludes prose/timestamps in scratchpad.md and `.agent/.persist-state-*.json` so:
+      - mere timestamp churn cannot defeat MAX_STALL, and
+      - editing an already-dirty tracked/untracked file DOES reset stall.
+    """
+    h = hashlib.sha1()
+    h.update(parse_status(text).encode("utf-8", errors="replace"))
+    h.update(b"\0")
+    h.update("\n".join(unchecked_items(text, "Open loops")).encode("utf-8", errors="replace"))
+    h.update(b"\0")
+    h.update("\n".join(unchecked_items(text, "Backlog")).encode("utf-8", errors="replace"))
+    parts = [h.hexdigest()[:12]]
     try:
         head = subprocess.run(
             ["git", "rev-parse", "HEAD"], cwd=str(workdir), capture_output=True, text=True, timeout=3
         )
-        stat = subprocess.run(
-            ["git", "status", "--porcelain"], cwd=str(workdir), capture_output=True, text=True, timeout=3
-        )
         if head.returncode == 0:
             parts.append(head.stdout.strip()[:12])
-        if stat.returncode == 0:
-            parts.append(hashlib.sha1(stat.stdout.encode("utf-8", errors="replace")).hexdigest()[:12])
+        diff = subprocess.run(
+            ["git", "diff", "--no-color", "--", ".", ":!.agent/.persist-state-*.json"],
+            cwd=str(workdir), capture_output=True, text=True, timeout=5,
+        )
+        cdiff = subprocess.run(
+            ["git", "diff", "--cached", "--no-color", "--", ".", ":!.agent/.persist-state-*.json"],
+            cwd=str(workdir), capture_output=True, text=True, timeout=5,
+        )
+        dh = hashlib.sha1()
+        if diff.returncode == 0:
+            dh.update(diff.stdout.encode("utf-8", errors="replace"))
+        dh.update(b"\0")
+        if cdiff.returncode == 0:
+            dh.update(cdiff.stdout.encode("utf-8", errors="replace"))
+        parts.append(dh.hexdigest()[:12])
+        others = subprocess.run(
+            ["git", "ls-files", "--others", "--exclude-standard"],
+            cwd=str(workdir), capture_output=True, text=True, timeout=3,
+        )
+        if others.returncode == 0:
+            oh = hashlib.sha1()
+            for rel in sorted(others.stdout.splitlines()):
+                if ".persist-state-" in rel:
+                    continue
+                fp = workdir / rel
+                try:
+                    st = fp.stat()
+                    oh.update(f"{rel}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8", errors="replace"))
+                except OSError:
+                    continue
+            parts.append(oh.hexdigest()[:12])
     except Exception:
         pass
     return ":".join(parts)
@@ -457,17 +496,18 @@ def main() -> int:
     if len(text.encode("utf-8")) > MAX_SCRATCHPAD_BYTES:
         notes.append("ВАЖНО: scratchpad >16 КБ — сжать закрытые [x] и старые решения.")
     if stall >= 2:
-        notes.append("ВНИМАНИЕ: прогресс не сдвинулся 2+ тика — смени подход, проверь корень проблемы или зафиксируй блокер в Deferred.")
+        stall_tag = f"{stall}/{MAX_STALL}" if MAX_STALL > 0 else str(stall)
+        notes.append(f"ВНИМАНИЕ: прогресс не сдвинулся ({stall_tag}) — смени подход, проверь корень проблемы или зафиксируй блокер в Deferred.")
 
     if verify_failure:
         reason = (
-            f"[/persist v2.1 {tag}] Нельзя завершить как done: "
+            f"[/persist v2.2 {tag}] Нельзя завершить как done: "
             f"{verify_failure}. Исправь причину, перепроверь Verify и обнови {scratchpad}."
         )
     elif loops:
         preview = "; ".join(item[:90] for item in loops[:3])
         reason = (
-            f"[/persist v2.1 {tag}] В {scratchpad} осталось "
+            f"[/persist v2.2 {tag}] В {scratchpad} осталось "
             f"{len(loops)} открытых задач: {preview}. Не сдавай ход (и не прячь за "
             "waiting-external/done): сделай следующий реальный шаг (код/тест/замер), "
             "обнови scratchpad и двигайся дальше."
@@ -475,13 +515,13 @@ def main() -> int:
     elif backlog:
         preview = "; ".join(item[:90] for item in backlog[:3])
         reason = (
-            f"[/persist v2.1 {tag}] Open loops пуст, но в ## Backlog "
+            f"[/persist v2.2 {tag}] Open loops пуст, но в ## Backlog "
             f"осталось {len(backlog)} задач: {preview}. Перенеси следующую самую важную "
             f"в ## Open loops, держи Status = active и начинай делать в {scratchpad}."
         )
     else:
         reason = (
-            f"[/persist v2.1 {tag}] Status=active, Open loops и Backlog "
+            f"[/persist v2.2 {tag}] Status=active, Open loops и Backlog "
             f"пусты в {scratchpad}. Сверься с ## Global goal, ROADMAP/TODO/docs/AGENTS.md: "
             "проведи 1 проактивный аудит (недоделанные глобальные фичи, слабая метрика, "
             "негативные тесты, узкое место), добавь 1–3 реальные задачи и начни первую. "
