@@ -11,6 +11,14 @@ tags: [persist, persistent-loop, ralph, codex, river, autonomous, scratchpad, ch
 - **От Ralph Wiggum / Claude Code:** `Stop` hook не верит словам модели «я закончил» — проверяет `Open loops`, `Backlog` и опционально реальную команду **`## Verify`**, плюс поддержка fresh-context внешнего цикла (`loop.sh`).
 - **От River Pilot:** компактный durable-файл `.agent/scratchpad.md` (до 16 КБ), 3-уровневая политика решений без ступора, `PAUSED`, тихие тики и backoff.
 
+## По одной команде `/persist` (zero-config)
+
+Если пользователь написал просто **`/persist`** (без дополнительных инструкций):
+1. **Ничего не переспрашивай** — сразу запускай цикл.
+2. Если `.agent/scratchpad.md` ещё нет — **создай его сам**: вытащи `## Global goal`, `## Verify` (команду тестов/билда), `## Open loops` и `## Backlog` из `ROADMAP.md`, `TODO.md`, `docs/`, `AGENTS.md`, `package.json`/`pyproject.toml` и `git log -n 10`. Поставь `## Status` = `active`.
+3. Если `.agent/scratchpad.md` уже есть — переведи `## Status` в `active` (если не стоит `PAUSED`), прочитай его и **сразу выполняй** верхнюю задачу из `Open loops` (или из `Backlog`, или проведи аудит и сам создай задачи).
+4. На `Stop` дальше тебя автоматически ведёт `persist_stop.py`.
+
 ## Подкоманды
 
 - **`/persist`** (или **`/persist <задача>`**) — включить цикл, создать/прочитать `.agent/scratchpad.md`, держать `Status: active`.
