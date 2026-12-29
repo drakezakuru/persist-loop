@@ -134,6 +134,31 @@ def test_hook_modes_v21() -> None:
         assert run_hook(["--format=zcode"], {"cwd": d, "session_id": "z1", "stop_hook_active": False}).get("decision") == "block"
         assert run_hook(["--format=claude"], {"cwd": d, "conversationId": "cl1", "stop_hook_active": False}).get("decision") == "block"
 
+        # .agent/prd.json (snarktank/ralph contract): passes != true blocks BOTH waiting-external and done
+        prd = ag / "prd.json"
+        prd.write_text(json.dumps([
+            {"id": "T1", "title": "Export CLI", "passes": True},
+            {"id": "T2", "title": "Critic tests", "passes": False},
+        ]), encoding="utf-8")
+        sp.write_text("# S\n\n## Status\ndone\n\n## Open loops\n- [x] done\n", encoding="utf-8")
+        rp1 = run_hook([], {"cwd": d, "conversationId": "prd1", "terminationReason": "NO_TOOL_CALL", "continuationActive": False})
+        assert rp1.get("decision") == "continue" and "T2: Critic tests" in rp1["reason"], rp1
+
+        sp.write_text("# S\n\n## Status\nwaiting-external\n\n## Open loops\n- [x] done\n", encoding="utf-8")
+        rp2 = run_hook([], {"cwd": d, "conversationId": "prd2", "terminationReason": "NO_TOOL_CALL", "continuationActive": False})
+        assert rp2.get("decision") == "continue" and "prd.json" in rp2["reason"], rp2
+
+        # Invalid prd.json also blocks stopping
+        prd.write_text("{broken", encoding="utf-8")
+        sp.write_text("# S\n\n## Status\ndone\n", encoding="utf-8")
+        rp_bad = run_hook([], {"cwd": d, "conversationId": "prd3", "terminationReason": "NO_TOOL_CALL", "continuationActive": False})
+        assert rp_bad.get("decision") == "continue" and "invalid JSON" in rp_bad["reason"], rp_bad
+
+        # All passes: true (in {"tasks": [...]} form) allows `done`
+        prd.write_text(json.dumps({"tasks": [{"id": "T1", "title": "ok", "passes": True}]}), encoding="utf-8")
+        assert run_hook([], {"cwd": d, "conversationId": "prd4", "terminationReason": "NO_TOOL_CALL", "continuationActive": False}) == {}
+        prd.unlink()
+
         # Negative: USER_CANCELED / ERROR / waiting-user
         assert run_hook([], {"cwd": d, "conversationId": "a1", "terminationReason": "USER_CANCELED", "continuationActive": True}) == {}
         assert run_hook([], {"cwd": d, "conversationId": "a1", "terminationReason": "ERROR", "continuationActive": True}) == {}

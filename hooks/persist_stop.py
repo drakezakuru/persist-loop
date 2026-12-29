@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Universal Stop hook for /persist v2.2 autonomous loops.
+"""Universal Stop hook for /persist v3.0 autonomous loops.
 
 Combines:
   - OpenAI Codex:      checks `## Global goal`, `## Open loops`, and `## Backlog`
-  - Ralph Wiggum:      optional deterministic `## Verify` gate (`PERSIST_RUN_VERIFY=1`)
+  - Ralph Wiggum:      optional `.agent/prd.json` (`passes: false/true` contract)
+                       + optional deterministic `## Verify` gate (`PERSIST_RUN_VERIFY=1`)
+  - loop-engineering:  Maker/Checker audit gate before allowing `waiting-external` / `done`
   - River Pilot:       compact `.agent/scratchpad.md` (<=16 KB) + strict safety brakes
 
 Supports multiple agent harness payload schemas:
@@ -124,6 +126,35 @@ def unchecked_items(text: str, heading: str) -> list[str]:
         return []
     task_re = re.compile(r"^\s*(?:[-*+]|\d+\.)\s*\[\s\]\s+")
     return [line.strip() for line, in_fence in _strip_fences(body.splitlines()) if not in_fence and task_re.match(line)]
+
+
+def pending_prd_items(scratchpad: Path) -> list[str]:
+    """Read optional `.agent/prd.json` (snarktank/ralph style) and return items with passes != true."""
+    prd = scratchpad.parent / "prd.json"
+    if not prd.is_file():
+        return []
+    try:
+        raw = json.loads(prd.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return ["prd.json: invalid JSON (fix before stopping)"]
+    if isinstance(raw, list):
+        items = raw
+    elif isinstance(raw, dict):
+        items = raw.get("tasks") or raw.get("userStories") or raw.get("items") or []
+    else:
+        return ["prd.json: expected list or object with tasks/userStories"]
+    if not isinstance(items, list):
+        return ["prd.json: tasks must be a list"]
+    pending: list[str] = []
+    for idx, item in enumerate(items, 1):
+        if not isinstance(item, dict):
+            continue
+        if item.get("passes") is True:
+            continue
+        tid = str(item.get("id") or f"#{idx}")
+        title = str(item.get("title") or item.get("description") or "untitled")[:90]
+        pending.append(f"{tid}: {title}")
+    return pending
 
 
 def parse_verify_cmd(text: str) -> str:
@@ -301,6 +332,7 @@ def main() -> int:
     status = parse_status(text)
     loops = unchecked_items(text, "Open loops")
     backlog = unchecked_items(text, "Backlog")
+    prd_pending = pending_prd_items(scratchpad)
 
     if status in STOP_STATUSES or status not in {"active", "waiting-external", "done"}:
         write_state(spath, None)
@@ -323,17 +355,19 @@ def main() -> int:
                 verify_failure = f"Verify failed ({verify_cmd}) -> {detail}"
 
     audit_count = int(state.get("audit", 0))
-    if status == "waiting-external" and not loops and not backlog and audit_count >= 1:
+    if status == "waiting-external" and not prd_pending and not loops and not backlog and audit_count >= 1:
         write_state(spath, None)
         print("{}")
         return 0
 
-    if status == "done" and not loops and not backlog and not verify_failure:
+    if status == "done" and not prd_pending and not loops and not backlog and not verify_failure:
         write_state(spath, None)
         print("{}")
         return 0
 
     sig = _progress_sig(scratchpad.parent.parent, text)
+    if prd_pending:
+        sig += ":" + hashlib.sha1("\n".join(prd_pending).encode("utf-8", errors="replace")).hexdigest()[:8]
     stall = int(state.get("stall", 0)) + 1 if (state.get("sig") and sig == state.get("sig")) else 0
     if MAX_STALL > 0 and stall >= MAX_STALL:
         state["capped"] = True
@@ -342,7 +376,7 @@ def main() -> int:
         print("{}")
         return 0
     next_count = count + 1
-    next_audit = audit_count + (1 if (status == "waiting-external" and not loops and not backlog) else 0)
+    next_audit = audit_count + (1 if (status == "waiting-external" and not prd_pending and not loops and not backlog) else 0)
     write_state(spath, {"count": next_count, "capped": False, "stall": stall, "sig": sig, "audit": next_audit})
     tag = f"{next_count}/{MAX_CONTINUES}" if MAX_CONTINUES > 0 else f"#{next_count} ∞"
 
@@ -355,13 +389,20 @@ def main() -> int:
 
     if verify_failure:
         reason = (
-            f"[/persist v2.2 {tag}] Нельзя завершить как done: "
+            f"[/persist v3.0 {tag}] Нельзя завершить как done: "
             f"{verify_failure}. Исправь причину, перепроверь Verify и обнови {scratchpad}."
+        )
+    elif prd_pending:
+        preview = "; ".join(prd_pending[:3])
+        reason = (
+            f"[/persist v3.0 {tag}] В .agent/prd.json осталось {len(prd_pending)} непройденных "
+            f"задач (passes != true): {preview}. Нельзя уходить в waiting-external/done — "
+            "возьми следующую, реализуй, проверь реальным тестом (Maker -> Checker) и только потом ставь passes: true."
         )
     elif loops:
         preview = "; ".join(item[:90] for item in loops[:3])
         reason = (
-            f"[/persist v2.2 {tag}] В {scratchpad} осталось "
+            f"[/persist v3.0 {tag}] В {scratchpad} осталось "
             f"{len(loops)} открытых задач: {preview}. Не сдавай ход (и не прячь за "
             "waiting-external/done): сделай следующий реальный шаг (код/тест/замер), "
             "обнови scratchpad и двигайся дальше."
@@ -369,18 +410,18 @@ def main() -> int:
     elif backlog:
         preview = "; ".join(item[:90] for item in backlog[:3])
         reason = (
-            f"[/persist v2.2 {tag}] Open loops пуст, но в ## Backlog "
+            f"[/persist v3.0 {tag}] Open loops пуст, но в ## Backlog "
             f"осталось {len(backlog)} задач: {preview}. Перенеси следующую самую важную "
             f"в ## Open loops, держи Status = active и начинай делать в {scratchpad}."
         )
     else:
         reason = (
-            f"[/persist v2.3 {tag}] Open loops и Backlog пусты в {scratchpad} (Status={status}). "
-            "Не сдавай ход сразу: сверься с изначальным запросом пользователя, ## Global goal, "
-            "PLAN_*.md/ROADMAP/TODO/docs/AGENTS.md и непокрытыми модулями без тестов. "
-            "Если осталось хоть что-то недоделанное — добавь 1–3 конкретные задачи в Open loops, "
-            "верни Status = active и начинай делать первую. "
-            "Уходи в waiting-external/done только если после этой сверки локальной работы реально 0."
+            f"[/persist v3.0 {tag}] Open loops и Backlog пусты в {scratchpad} (Status={status}). "
+            "Сделай Maker/Checker сверку: перечитай изначальный запрос пользователя, ## Global goal, "
+            "PLAN_*.md/ROADMAP/TODO/docs/AGENTS.md и непокрытые модули без тестов (при наличии субагентов — "
+            "прогони read-only критика). Если осталось хоть что-то недоделанное — добавь 1–3 задачи в Open loops "
+            "или .agent/prd.json, верни Status = active и делай первую. Уходи в waiting-external/done только "
+            "если после этой сверки локальной работы реально 0."
         )
 
     if notes:
