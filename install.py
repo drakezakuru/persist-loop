@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Auto-detect installed AI coding harnesses and install /persist skill + Stop hook.
+"""Auto-detect installed AI coding harnesses and install /persist v2.1 skill + Stop hook.
 
 Supported harnesses:
   - Antigravity (`~/.gemini/config`): skill + `hooks.json` Stop hook (`continue`)
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -26,14 +27,14 @@ REPO_ROOT = Path(__file__).resolve().parent
 SKILL_SRC = REPO_ROOT / "SKILL.md"
 HOOK_SRC = REPO_ROOT / "hooks" / "persist_stop.py"
 STAMP = datetime.now().strftime("%Y%m%d-%H%M%S")
+HOOK_TIMEOUT_SECS = 75
+HOOK_TIMEOUT_MS = HOOK_TIMEOUT_SECS * 1000
 
 
 def backup_file(path: Path, dry_run: bool) -> None:
-    if not path.exists():
+    if not path.exists() or dry_run:
         return
-    bak = path.with_name(f"{path.name}.bak-persist-{STAMP}")
-    if not dry_run:
-        shutil.copy2(path, bak)
+    shutil.copy2(path, path.with_name(f"{path.name}.bak-persist-{STAMP}"))
 
 
 def install_skill(target_dir: Path, dry_run: bool) -> str:
@@ -66,10 +67,19 @@ def install_hook_script(home: Path, dry_run: bool) -> Path:
     return dst
 
 
-def load_json(path: Path) -> dict:
+def load_json(path: Path) -> tuple[dict | None, str]:
     if not path.exists():
-        return {}
-    return json.loads(path.read_text(encoding="utf-8"))
+        return {}, ""
+    raw = path.read_text(encoding="utf-8")
+    if not raw.strip():
+        return {}, ""
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return None, f"expected JSON object in {path}"
+        return data, ""
+    except json.JSONDecodeError as exc:
+        return None, f"invalid JSON in {path}: {exc}"
 
 
 def save_json(path: Path, data: dict, dry_run: bool) -> None:
@@ -80,6 +90,10 @@ def save_json(path: Path, data: dict, dry_run: bool) -> None:
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+def _prefix(dry_run: bool) -> str:
+    return "[dry-run] " if dry_run else ""
+
+
 def configure_agy(home: Path, hook_path: Path, dry_run: bool, uninstall: bool) -> list[str]:
     base = home / ".gemini" / "config"
     if not base.exists():
@@ -87,28 +101,33 @@ def configure_agy(home: Path, hook_path: Path, dry_run: bool, uninstall: bool) -
     out = [f"Antigravity ({base}):"]
     skill_dir = base / "skills" / "persist"
     hooks_file = base / "hooks.json"
+    data, err = load_json(hooks_file)
+    if err:
+        out.append(f"  skipped hook ({err})")
+        if not uninstall:
+            out.append("  " + install_skill(skill_dir, dry_run))
+        return out
+    assert data is not None
     if uninstall:
         out.append("  " + remove_skill(skill_dir, dry_run))
-        if hooks_file.exists():
-            data = load_json(hooks_file)
-            if "persist-stop-gate" in data:
-                data.pop("persist-stop-gate", None)
-                save_json(hooks_file, data, dry_run)
-                out.append(f"  removed persist-stop-gate from {hooks_file}")
+        if "persist-stop-gate" in data:
+            data.pop("persist-stop-gate", None)
+            save_json(hooks_file, data, dry_run)
+            out.append(f"  {_prefix(dry_run)}removed persist-stop-gate from {hooks_file}")
         return out
     out.append("  " + install_skill(skill_dir, dry_run))
-    data = load_json(hooks_file)
+    quoted = shlex.quote(str(hook_path))
     data["persist-stop-gate"] = {
         "Stop": [
             {
                 "type": "command",
-                "command": f"python3 {hook_path} --format agy",
-                "timeout": 10,
+                "command": f"python3 {quoted} --format agy",
+                "timeout": HOOK_TIMEOUT_SECS,
             }
         ]
     }
     save_json(hooks_file, data, dry_run)
-    out.append(f"  hook -> {hooks_file} (persist-stop-gate, format=agy)")
+    out.append(f"  {_prefix(dry_run)}hook -> {hooks_file} (persist-stop-gate, format=agy, timeout={HOOK_TIMEOUT_SECS}s)")
     return out
 
 
@@ -122,26 +141,31 @@ def configure_zcode(home: Path, hook_path: Path, dry_run: bool, uninstall: bool)
     if uninstall:
         out.append("  " + remove_skill(skill_dir, dry_run))
         if cfg_file.exists():
-            data = load_json(cfg_file)
+            data, err = load_json(cfg_file)
+            if err:
+                out.append(f"  skipped hook ({err})")
+                return out
+            assert data is not None
             stops = data.get("hooks", {}).get("events", {}).get("Stop", [])
-            new_stops = [
-                g for g in stops
-                if "persist_stop.py" not in json.dumps(g)
-            ]
+            new_stops = [g for g in stops if "persist_stop.py" not in json.dumps(g)]
             if len(new_stops) != len(stops):
                 if new_stops:
                     data["hooks"]["events"]["Stop"] = new_stops
                 else:
                     data["hooks"]["events"].pop("Stop", None)
                 save_json(cfg_file, data, dry_run)
-                out.append(f"  removed Stop hook from {cfg_file}")
+                out.append(f"  {_prefix(dry_run)}removed Stop hook from {cfg_file}")
         return out
     out.append("  " + install_skill(skill_dir, dry_run))
     if cfg_file.exists():
-        data = load_json(cfg_file)
+        data, err = load_json(cfg_file)
+        if err:
+            out.append(f"  skipped hook ({err})")
+            return out
+        assert data is not None
         hooks = data.setdefault("hooks", {})
         hooks.setdefault("enabled", True)
-        hooks.setdefault("timeoutMs", 8000)
+        hooks["timeoutMs"] = max(int(hooks.get("timeoutMs", 0) or 0), HOOK_TIMEOUT_MS)
         events = hooks.setdefault("events", {})
         stops = [g for g in events.get("Stop", []) if "persist_stop.py" not in json.dumps(g)]
         stops.append(
@@ -151,7 +175,7 @@ def configure_zcode(home: Path, hook_path: Path, dry_run: bool, uninstall: bool)
                         "type": "process",
                         "command": "python3",
                         "args": [str(hook_path), "--format", "zcode"],
-                        "timeoutMs": 8000,
+                        "timeoutMs": HOOK_TIMEOUT_MS,
                         "statusMessage": "persist loop check",
                     }
                 ]
@@ -159,7 +183,7 @@ def configure_zcode(home: Path, hook_path: Path, dry_run: bool, uninstall: bool)
         )
         events["Stop"] = stops
         save_json(cfg_file, data, dry_run)
-        out.append(f"  hook -> {cfg_file} (Stop, format=zcode)")
+        out.append(f"  {_prefix(dry_run)}hook -> {cfg_file} (Stop, format=zcode, timeoutMs={HOOK_TIMEOUT_MS})")
     else:
         out.append(f"  skipped hook ({cfg_file} not found)")
     return out
@@ -172,39 +196,44 @@ def configure_claude(home: Path, hook_path: Path, dry_run: bool, uninstall: bool
     out = [f"Claude Code ({base}):"]
     skill_dir = base / "skills" / "persist"
     settings_file = base / "settings.json"
+    data, err = load_json(settings_file)
+    if err:
+        out.append(f"  skipped hook ({err})")
+        if not uninstall:
+            out.append("  " + install_skill(skill_dir, dry_run))
+        return out
+    assert data is not None
     if uninstall:
         out.append("  " + remove_skill(skill_dir, dry_run))
-        if settings_file.exists():
-            data = load_json(settings_file)
-            stops = data.get("hooks", {}).get("Stop", [])
-            new_stops = [g for g in stops if "persist_stop.py" not in json.dumps(g)]
-            if len(new_stops) != len(stops):
-                if new_stops:
-                    data["hooks"]["Stop"] = new_stops
-                else:
-                    data["hooks"].pop("Stop", None)
-                save_json(settings_file, data, dry_run)
-                out.append(f"  removed Stop hook from {settings_file}")
+        stops = data.get("hooks", {}).get("Stop", [])
+        new_stops = [g for g in stops if "persist_stop.py" not in json.dumps(g)]
+        if len(new_stops) != len(stops):
+            if new_stops:
+                data["hooks"]["Stop"] = new_stops
+            else:
+                data["hooks"].pop("Stop", None)
+            save_json(settings_file, data, dry_run)
+            out.append(f"  {_prefix(dry_run)}removed Stop hook from {settings_file}")
         return out
     out.append("  " + install_skill(skill_dir, dry_run))
-    data = load_json(settings_file)
     hooks = data.setdefault("hooks", {})
     stops = [g for g in hooks.get("Stop", []) if "persist_stop.py" not in json.dumps(g)]
+    quoted = shlex.quote(str(hook_path))
     stops.append(
         {
             "matcher": "",
             "hooks": [
                 {
                     "type": "command",
-                    "command": f"python3 {hook_path} --format claude",
-                    "timeout": 10,
+                    "command": f"python3 {quoted} --format claude",
+                    "timeout": HOOK_TIMEOUT_SECS,
                 }
             ],
         }
     )
     hooks["Stop"] = stops
     save_json(settings_file, data, dry_run)
-    out.append(f"  hook -> {settings_file} (Stop, format=claude)")
+    out.append(f"  {_prefix(dry_run)}hook -> {settings_file} (Stop, format=claude, timeout={HOOK_TIMEOUT_SECS}s)")
     return out
 
 

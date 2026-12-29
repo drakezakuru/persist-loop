@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Universal Stop hook for /persist v2.0 autonomous loops.
+"""Universal Stop hook for /persist v2.1 autonomous loops.
 
 Combines:
   - OpenAI Codex:      checks `## Global goal`, `## Open loops`, and `## Backlog`
   - Ralph Wiggum:      optional deterministic `## Verify` gate (`PERSIST_RUN_VERIFY=1`)
-  - River Pilot:       compact `.agent/scratchpad.md` state + strict safety brakes
+  - River Pilot:       compact `.agent/scratchpad.md` (<=16 KB) + strict safety brakes
 
 Supports multiple agent harness payload schemas:
   --format agy     (default) Antigravity 2.0 / CLI: returns {"decision": "continue", "reason": ...}
@@ -12,12 +12,14 @@ Supports multiple agent harness payload schemas:
   --format claude  Claude Code (alias of zcode):   returns {"decision": "block", "reason": ...}
 
 Environment knobs:
-  PERSIST_MAX_CONTINUES   max consecutive auto-continuations per user turn (default: 6)
+  PERSIST_MAX_CONTINUES   max auto-continuations per turn (default: 0 = unlimited!)
+  PERSIST_MAX_STALL       stop after N identical no-progress ticks (default: 4; 0 = unlimited)
   PERSIST_RUN_VERIFY      set to "1" to run `## Verify` shell command before allowing `done`
   PERSIST_VERIFY_TIMEOUT  seconds for `## Verify` command timeout (default: 60)
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -25,9 +27,19 @@ import subprocess
 import sys
 from pathlib import Path
 
-MAX_CONTINUES = int(os.environ.get("PERSIST_MAX_CONTINUES", "6"))
-RUN_VERIFY = os.environ.get("PERSIST_RUN_VERIFY", "0") == "1"
-VERIFY_TIMEOUT = int(os.environ.get("PERSIST_VERIFY_TIMEOUT", "60"))
+
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    try:
+        return max(minimum, int(os.environ.get(name, str(default)).strip()))
+    except Exception:
+        return default
+
+
+MAX_CONTINUES = _env_int("PERSIST_MAX_CONTINUES", 0, 0)
+MAX_STALL = _env_int("PERSIST_MAX_STALL", 4, 0)
+RUN_VERIFY = os.environ.get("PERSIST_RUN_VERIFY", "0").strip() == "1"
+VERIFY_TIMEOUT = _env_int("PERSIST_VERIFY_TIMEOUT", 60, 1)
+MAX_SCRATCHPAD_BYTES = 16 * 1024
 STOP_STATUSES = {"paused", "waiting-user", "stopped"}
 
 
@@ -35,14 +47,16 @@ def find_scratchpad(payload: dict) -> Path | None:
     candidates: list[Path] = []
     cwd = payload.get("cwd")
     if cwd:
-        p = Path(cwd)
+        p = Path(cwd).expanduser().resolve()
         candidates.append(p / ".agent" / "scratchpad.md")
         for parent in p.parents:
-            if (parent / ".git").exists() or (parent / ".agent" / "scratchpad.md").exists():
-                candidates.append(parent / ".agent" / "scratchpad.md")
+            sp = parent / ".agent" / "scratchpad.md"
+            candidates.append(sp)
+            if sp.is_file():
                 break
     for wp in payload.get("workspacePaths") or []:
-        candidates.append(Path(wp) / ".agent" / "scratchpad.md")
+        if wp:
+            candidates.append(Path(wp).expanduser().resolve() / ".agent" / "scratchpad.md")
     seen: set[str] = set()
     for c in candidates:
         key = str(c)
@@ -54,20 +68,53 @@ def find_scratchpad(payload: dict) -> Path | None:
     return None
 
 
+def _strip_fences(lines: list[str]) -> list[tuple[str, bool]]:
+    """Return (line, in_fence) pairs so headings/tasks inside code blocks are ignored."""
+    out: list[tuple[str, bool]] = []
+    in_fence = False
+    for line in lines:
+        if re.match(r"^\s*```", line):
+            in_fence = not in_fence
+            out.append((line, True))
+            continue
+        out.append((line, in_fence))
+    return out
+
+
 def section_body(text: str, heading: str) -> str:
-    pattern = rf"(?is)^##\s*{re.escape(heading)}\s*\n(.*?)(?=^##\s|\Z)"
-    m = re.search(pattern, text, re.MULTILINE)
-    return m.group(1).strip() if m else ""
+    lines = text.splitlines()
+    tagged = _strip_fences(lines)
+    hpat = re.compile(rf"(?i)^##\s*{re.escape(heading)}(?:\s*[:—-]\s*(.*))?\s*$")
+    any_h = re.compile(r"^##\s+\S")
+    collected: list[str] = []
+    inside = False
+    for line, in_fence in tagged:
+        if not inside:
+            if not in_fence:
+                m = hpat.match(line)
+                if m:
+                    inside = True
+                    inline = (m.group(1) or "").strip()
+                    if inline:
+                        collected.append(inline)
+            continue
+        if not in_fence and any_h.match(line):
+            break
+        collected.append(line)
+    return "\n".join(collected).strip()
 
 
 def parse_status(text: str) -> str:
-    head = "\n".join(text.splitlines()[:8]).upper()
-    if "PAUSED" in head and "## STATUS" not in head:
-        return "paused"
     body = section_body(text, "Status")
     if not body:
+        # Only treat an explicit standalone PAUSED marker line (not prose containing the word "paused").
+        for line, in_fence in _strip_fences(text.splitlines()[:8]):
+            if not in_fence and re.match(r"^\s*(?:#+\s*)?PAUSED(?:\b|\s*[:—-])", line.strip()):
+                return "paused"
         return ""
     first_line = body.splitlines()[0].strip().lower()
+    first_line = re.sub(r"^[-*+]\s+", "", first_line)
+    first_line = first_line.strip("`*_ ")
     return re.split(r"[\s|—:]+", first_line, maxsplit=1)[0]
 
 
@@ -75,15 +122,15 @@ def unchecked_items(text: str, heading: str) -> list[str]:
     body = section_body(text, heading)
     if not body:
         return []
-    return [line.strip() for line in body.splitlines() if re.match(r"^\s*-\s*\[\s\]\s+", line)]
+    task_re = re.compile(r"^\s*(?:[-*+]|\d+\.)\s*\[\s\]\s+")
+    return [line.strip() for line, in_fence in _strip_fences(body.splitlines()) if not in_fence and task_re.match(line)]
 
 
 def parse_verify_cmd(text: str) -> str:
     body = section_body(text, "Verify")
     if not body:
         return ""
-    # Support optional fenced code block or plain first non-comment line
-    fence = re.search(r"```(?:sh|bash|shell)?\s*\n(.*?)\n```", body, re.DOTALL | re.IGNORECASE)
+    fence = re.search(r"```(?:sh|bash|shell)?\s*\r?\n(.*?)\r?\n```", body, re.DOTALL | re.IGNORECASE)
     if fence:
         return fence.group(1).strip()
     for line in body.splitlines():
@@ -113,24 +160,44 @@ def run_verify(cmd: str, workdir: Path) -> tuple[bool, str]:
     return False, f"exit {res.returncode}: {tail}"
 
 
-def counter_path(conv_id: str, scratchpad: Path) -> Path:
-    safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", conv_id or "default")[:80]
-    return scratchpad.parent / f".persist-continues-{safe}.json"
-
-
-def read_count(path: Path) -> int:
+def _progress_sig(workdir: Path, text: str) -> str:
+    """Cheap hash of repo state + scratchpad tasks to detect stalls."""
+    parts = [hashlib.sha1(text.encode("utf-8", errors="replace")).hexdigest()[:12]]
     try:
-        return int(json.loads(path.read_text(encoding="utf-8")).get("count", 0))
+        head = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=str(workdir), capture_output=True, text=True, timeout=3
+        )
+        stat = subprocess.run(
+            ["git", "status", "--porcelain"], cwd=str(workdir), capture_output=True, text=True, timeout=3
+        )
+        if head.returncode == 0:
+            parts.append(head.stdout.strip()[:12])
+        if stat.returncode == 0:
+            parts.append(hashlib.sha1(stat.stdout.encode("utf-8", errors="replace")).hexdigest()[:12])
     except Exception:
-        return 0
+        pass
+    return ":".join(parts)
 
 
-def write_count(path: Path, count: int) -> None:
+def state_path(conv_id: str, scratchpad: Path) -> Path:
+    safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", conv_id or "default")[:80]
+    return scratchpad.parent / f".persist-state-{safe}.json"
+
+
+def read_state(path: Path) -> dict:
     try:
-        if count <= 0:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def write_state(path: Path, data: dict | None) -> None:
+    try:
+        if not data:
             path.unlink(missing_ok=True)
         else:
-            path.write_text(json.dumps({"count": count}), encoding="utf-8")
+            path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     except Exception:
         pass
 
@@ -170,12 +237,20 @@ def main() -> int:
         print("{}")
         return 0
 
-    cpath = counter_path(conv_id, scratchpad)
+    spath = state_path(conv_id, scratchpad)
     if not continuation_active:
-        count = 0
-        write_count(cpath, 0)
+        state: dict = {"count": 0, "capped": False, "stall": 0, "sig": ""}
     else:
-        count = read_count(cpath)
+        state = read_state(spath)
+        state.setdefault("count", 0)
+        state.setdefault("capped", False)
+        state.setdefault("stall", 0)
+        state.setdefault("sig", "")
+
+    # Never re-arm after hitting MAX_CONTINUES within the same continuation turn.
+    if continuation_active and state.get("capped"):
+        print("{}")
+        return 0
 
     try:
         text = scratchpad.read_text(encoding="utf-8", errors="replace")
@@ -187,17 +262,15 @@ def main() -> int:
     loops = unchecked_items(text, "Open loops")
     backlog = unchecked_items(text, "Backlog")
 
-    if status in STOP_STATUSES:
-        write_count(cpath, 0)
-        print("{}")
-        return 0
-    if status not in {"active", "waiting-external", "done"}:
-        write_count(cpath, 0)
+    if status in STOP_STATUSES or status not in {"active", "waiting-external", "done"}:
+        write_state(spath, None)
         print("{}")
         return 0
 
-    if count >= MAX_CONTINUES:
-        write_count(cpath, 0)
+    count = int(state.get("count", 0))
+    if MAX_CONTINUES > 0 and count >= MAX_CONTINUES:
+        state["capped"] = True
+        write_state(spath, state)
         print("{}")
         return 0
 
@@ -209,28 +282,43 @@ def main() -> int:
             if not ok:
                 verify_failure = f"Verify failed ({verify_cmd}) -> {detail}"
 
-    if status == "waiting-external" and not loops:
-        write_count(cpath, 0)
+    if status == "waiting-external" and not loops and not backlog:
+        write_state(spath, None)
         print("{}")
         return 0
 
     if status == "done" and not loops and not backlog and not verify_failure:
-        write_count(cpath, 0)
+        write_state(spath, None)
         print("{}")
         return 0
 
+    sig = _progress_sig(scratchpad.parent.parent, text)
+    stall = int(state.get("stall", 0)) + 1 if (state.get("sig") and sig == state.get("sig")) else 0
+    if MAX_STALL > 0 and stall >= MAX_STALL:
+        state["capped"] = True
+        state["stall"] = stall
+        write_state(spath, state)
+        print("{}")
+        return 0
     next_count = count + 1
-    write_count(cpath, next_count)
+    write_state(spath, {"count": next_count, "capped": False, "stall": stall, "sig": sig})
+    tag = f"{next_count}/{MAX_CONTINUES}" if MAX_CONTINUES > 0 else f"#{next_count} ∞"
+
+    notes: list[str] = []
+    if len(text.encode("utf-8")) > MAX_SCRATCHPAD_BYTES:
+        notes.append("ВАЖНО: scratchpad >16 КБ — сжать закрытые [x] и старые решения.")
+    if stall >= 2:
+        notes.append("ВНИМАНИЕ: прогресс не сдвинулся 2+ тика — смени подход, проверь корень проблемы или зафиксируй блокер в Deferred.")
 
     if verify_failure:
         reason = (
-            f"[/persist v2 {next_count}/{MAX_CONTINUES}] Нельзя завершить как done: "
+            f"[/persist v2.1 {tag}] Нельзя завершить как done: "
             f"{verify_failure}. Исправь причину, перепроверь Verify и обнови {scratchpad}."
         )
     elif loops:
         preview = "; ".join(item[:90] for item in loops[:3])
         reason = (
-            f"[/persist v2 {next_count}/{MAX_CONTINUES}] В {scratchpad} осталось "
+            f"[/persist v2.1 {tag}] В {scratchpad} осталось "
             f"{len(loops)} открытых задач: {preview}. Не сдавай ход (и не прячь за "
             "waiting-external/done): сделай следующий реальный шаг (код/тест/замер), "
             "обнови scratchpad и двигайся дальше."
@@ -238,18 +326,21 @@ def main() -> int:
     elif backlog:
         preview = "; ".join(item[:90] for item in backlog[:3])
         reason = (
-            f"[/persist v2 {next_count}/{MAX_CONTINUES}] Open loops пуст, но в ## Backlog "
+            f"[/persist v2.1 {tag}] Open loops пуст, но в ## Backlog "
             f"осталось {len(backlog)} задач: {preview}. Перенеси следующую самую важную "
             f"в ## Open loops, держи Status = active и начинай делать в {scratchpad}."
         )
     else:
         reason = (
-            f"[/persist v2 {next_count}/{MAX_CONTINUES}] Status=active, Open loops и Backlog "
+            f"[/persist v2.1 {tag}] Status=active, Open loops и Backlog "
             f"пусты в {scratchpad}. Сверься с ## Global goal, ROADMAP/TODO/docs/AGENTS.md: "
             "проведи 1 проактивный аудит (недоделанные глобальные фичи, слабая метрика, "
             "негативные тесты, узкое место), добавь 1–3 реальные задачи и начни первую. "
-            "Если глобальная цель реально исчерпана — переведи Status в done."
+            "Если конкретных пробелов не осталось — переведи Status в done и проверь Verify."
         )
+
+    if notes:
+        reason = f"{reason} {' '.join(notes)}"
 
     print(json.dumps({"decision": decision_value, "reason": reason}, ensure_ascii=False))
     return 0
